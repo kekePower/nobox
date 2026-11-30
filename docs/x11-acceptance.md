@@ -21,6 +21,10 @@ inventory is in `openbox-compatibility.md`; the implementation checklist is in
 - Nested-X tests exercise real client event streams and server-observed
   properties, parentage, focus, stacking, geometry, selections, shapes,
   colormaps, synchronized resize, RandR behavior, and crash recovery.
+- The `x11-session-recovery` test pauses Xvfb beyond the watchdog interval,
+  then stops the manager with its menu open. It checks client keyboard and
+  pointer input, workspace switching, recovery after process death, panel
+  lifetime, one autostart invocation, clean logout, and external handoff.
 - Runtime-control coverage sends the removed legacy shutdown opcode directly
   to the EWMH support window and proves the manager remains alive before the
   authenticated private-socket shutdown succeeds.

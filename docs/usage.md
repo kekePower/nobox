@@ -95,7 +95,9 @@ selected backend package is absent, the selector fails explicitly instead of
 falling back to a different display server.
 
 A source install places distinct **nobox** and **nobox (Wayland)** entries in
-the X11 and Wayland session directories. The Wayland entry always executes
+the X11 and Wayland session directories. The X11 entry runs `nobox --x11-session`
+to supervise the manager and recover surviving clients after a crash or stall.
+The Wayland entry always executes
 `nobox --backend wayland run --tty`; it cannot silently redirect an X11 login.
 If direct startup fails, return to the separate **nobox** entry and run the TTY
 doctor from a text console. See [troubleshooting.md](troubleshooting.md).

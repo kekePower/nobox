@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-common"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1816,7 +1816,7 @@ version = "0.3.0"
 
 [[package]]
 name = "nobox-panel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-x11"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "nobox-agent-seat",
@@ -1916,6 +1916,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
+ "signal-hook",
  "thiserror 2.0.19",
  "toml",
  "tracing",

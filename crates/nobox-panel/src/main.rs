@@ -35,6 +35,17 @@ enum PanelBackend {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if cli.ready
+        && let Some(expected) = env::var_os("NOBOX_PANEL_PARENT_PID")
+    {
+        use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+        set_parent_process_death_signal(Some(Signal::TERM))?;
+        // The manager may have died between spawn and installing the signal.
+        if getppid().map(|pid| pid.as_raw_pid().to_string().into()) != Some(expected) {
+            return Ok(());
+        }
+    }
     let path = cli.config.map_or_else(config_path, Ok)?;
     let config = if path.exists() {
         Config::load(&path)?

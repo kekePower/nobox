@@ -1720,6 +1720,11 @@ struct AgentShadow {
 }
 
 impl WindowManager {
+    /// XID holding the ICCCM manager selection on this connection.
+    pub fn selection_window(&self) -> u32 {
+        self.support_window
+    }
+
     /// Connects to an X server and claims its root window.
     ///
     /// No replacement attempt is made: starting nobox inside another window

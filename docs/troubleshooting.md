@@ -44,10 +44,32 @@ the lookup fails. Nobox never starts, so its configuration and crash logs do
 not explain the fallback.
 
 Install version 0.3.3 or later. For a normal `/usr` installation, the corrected
-entry is `Exec=/usr/bin/nobox`, with `TryExec=/usr/bin/nobox` unchanged. It takes
+launcher path is `/usr/bin/nobox`. The supervised X11 session entry adds
+`--x11-session` to its Exec line. The corrected entry takes
 effect at the next login; restarting LightDM is unnecessary and ends the
 current session. Removing older `/usr/local/bin` binaries does not fix this
 separate quoting problem.
+
+## X11 desktop stops responding after memory pressure
+
+The X11 display-manager session keeps a supervisor alive alongside the manager.
+It restarts a manager that dies after startup. It also asks the manager to
+convert its ICCCM selection to `TIMESTAMP` every five seconds. Four successive
+misses while the X server answers promptly trigger recovery. A stalled X server
+or a long scheduling delay invalidates the sample. Nobox cannot restore an X
+server that has exited or release another application's input grab.
+
+A replacement adopts surviving X clients and skips the login autostart script.
+A clean logout ends the session. A configured handoff lets the replacement
+command own the rest of the session. Three retries with increasing delays
+bound repeated failures within short runs. Direct `nobox run` launches remain
+available for nested displays and custom session managers.
+
+On Mageia with LightDM, inspect `~/.xsession-errors` for `nobox session:`
+messages. A missed-probe report records a responsive X server and a silent
+manager. For the kernel's OOM victim, inspect the kernel journal from the
+affected boot, for example `journalctl -k -b -1 -g 'oom-kill:|Killed process'`
+after a reboot.
 
 ## A Wayland login returns to the display manager
 

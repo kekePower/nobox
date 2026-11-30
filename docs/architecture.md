@@ -56,6 +56,13 @@ those clients to the root, and maps them; connection destruction also releases
 and rebuilds frames, EWMH lists, stacking, and focus. The nested-X gate exercises
 that forced-death path rather than relying on graceful-shutdown behavior.
 
+For an X11 display-manager login, a supervisor remains the session process.
+Its manager child announces the selection window over an inherited private
+socket. The supervisor probes that window's manager selection through its own
+X connection. Each observation belongs to one manager generation, including
+across in-process restarts where XIDs can be reused. Recovery targets the
+supervisor's child process. Other X clients remain connected.
+
 The backend owns exactly one manager selection, `WM_Sn`, on its dedicated
 support window. It serves the ICCCM-required `TARGETS`, `MULTIPLE`, and
 `TIMESTAMP` conversions but never claims `PRIMARY`, `SECONDARY`, or `CLIPBOARD`.

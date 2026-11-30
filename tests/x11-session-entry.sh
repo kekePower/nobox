@@ -18,7 +18,7 @@ trap 'rm -rf -- "$test_dir"' EXIT INT TERM
 cat >"$test_dir/session" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-exec /bin/sh -c 'exec '"$NOBOX_TEST_SESSION_COMMAND"' "$@"' nobox-session "$@"
+exec /bin/sh -c "exec $NOBOX_TEST_SESSION_COMMAND"
 EOF
 chmod +x "$test_dir/session"
 NOBOX_TEST_SESSION_COMMAND="$session_command" \

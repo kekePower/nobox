@@ -612,6 +612,13 @@ if(TARGET nobox-agent)
         SKIP_RETURN_CODE 77 TIMEOUT 90)
 endif()
 add_test(
+    NAME x11-session-recovery
+    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-session-recovery.sh"
+            "${NOBOX_EXECUTABLE}" "${NOBOX_PANEL_EXECUTABLE}"
+)
+set_tests_properties(x11-session-recovery PROPERTIES
+    LABELS "integration;x11" SKIP_RETURN_CODE 77 TIMEOUT 100)
+add_test(
     NAME x11-frame-smoke
     COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-frame-smoke.sh"
             "${NOBOX_EXECUTABLE}"

@@ -45,7 +45,9 @@ source "$(dirname "$0")/nested-x.sh"
 if [[ ${NOBOX_XSERVER:-auto} == auto ]] && command -v Xvfb >/dev/null 2>&1; then
     NOBOX_XSERVER=xvfb
 fi
-select_nested_x_server 1280 800
+# The Firefox-family probe checks the entire 16:9 video at 150% scaling.
+# Leave room for the browser chrome and heading at the widest test width.
+select_nested_x_server 1280 1100
 
 test_dir=$(mktemp -d)
 isolate_nested_session "$test_dir" private-bus
@@ -60,7 +62,7 @@ cat >"$test_dir/config.toml" <<EOF
 match = { kind = "normal" }
 maximized = "none"
 position = { x = 80, y = 60, output = "primary", force = true }
-size = { width = 1100, height = 600, width_basis = "content", height_basis = "content" }
+size = { width = 1100, height = 1000, width_basis = "content", height_basis = "content" }
 
 [agent]
 enabled = true
@@ -193,7 +195,7 @@ fi
 
 measurements="$test_dir/semantic-video.jsonl"
 if [[ "$family" == firefox ]]; then
-    for geometry in "80 40 1100 600" "420 40 760 600" "80 40 1100 600"; do
+    for geometry in "80 40 1100 1000" "420 40 760 1000" "80 40 1100 1000"; do
         read -r x y width height <<<"$geometry"
         if ! DISPLAY="$display" timeout 5s "$seat_probe_bound" "$socket" move-resize \
             nobox-browser-semantic-probe "$title" "$x" "$y" "$width" "$height" \

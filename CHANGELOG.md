@@ -7,15 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-11-30
+
 ### Fixed
 
+- Recover the X11 login session after a manager crash or a sustained event-loop
+  stall while Xorg remains responsive. Surviving applications are adopted by
+  the replacement manager. Login autostart runs once.
+- End the managed Linux panel when its manager dies so recovery starts a
+  single panel. The X11 crate advances to 0.3.6 and the common and panel
+  crates to 0.3.1.
+- Honor the configured initial workspace on startup.
 - Authenticate X11 event-loop wakeups with a per-process random cookie and
   remove the obsolete client-message shutdown opcode. Unrelated or forged X11
   traffic can no longer make Nobox exit cleanly and take a display-manager
   session down with it; the private runtime socket remains the only remote
   shutdown path.
-- Advance the `nobox-x11` crate patch version to 0.3.4. Other crate versions
-  are unchanged.
 
 ## [0.3.4] - 2026-09-12
 
@@ -305,7 +312,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Initial public release with the feature-complete X11 baseline.
 
-[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/kekePower/nobox/releases/tag/v0.3.5
 [0.3.1]: https://github.com/kekePower/nobox/releases/tag/v0.3.1
 [0.3.0]: https://github.com/kekePower/nobox/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kekePower/nobox/releases/tag/v0.2.0

@@ -314,6 +314,7 @@ impl PanelSupervisor {
                 BackendKind::X11 => "x11",
                 BackendKind::Wayland => "wayland",
             })
+            .env("NOBOX_PANEL_PARENT_PID", std::process::id().to_string())
             .arg("--ready")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

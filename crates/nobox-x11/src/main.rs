@@ -1,5 +1,6 @@
 //! X11 Nobox session executable.
 
+mod supervision;
 mod xsmp;
 
 use std::path::Path;
@@ -60,6 +61,12 @@ impl BackendDriver for X11Driver {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new("--x11-session")])
+    {
+        return supervision::run();
+    }
     run_backend::<X11Driver>()
 }
 
@@ -69,6 +76,7 @@ fn run_x11(
     no_autostart: bool,
     requested_sm_client_id: Option<&str>,
 ) -> Result<()> {
+    let supervisor = supervision::child_socket()?;
     let session_path = state_path()?;
     let mut restore = load_session_restore(&session_path);
     let mut initial_start = true;
@@ -89,6 +97,7 @@ fn run_x11(
         } else {
             None
         };
+        supervision::announce(&supervisor, wm.selection_window())?;
         if initial_start && !no_autostart {
             launch_autostart(path)?;
         }
@@ -119,6 +128,10 @@ fn run_x11(
             .context("X11 event loop stopped")?;
         drop(signals);
         let (snapshot, disposition) = outcome.into_parts();
+        supervision::disarm(
+            &supervisor,
+            matches!(disposition, RunDisposition::Restart { command: Some(_) }),
+        )?;
         if let Err(error) = snapshot.save(&session_path) {
             warn!(%error, path = %session_path.display(), "could not save session state");
         }
