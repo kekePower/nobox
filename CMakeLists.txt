@@ -377,6 +377,16 @@ if(TARGET nobox-panel)
     )
     set_tests_properties(x11-panel PROPERTIES LABELS integration
                          SKIP_RETURN_CODE 77 TIMEOUT 20)
+    find_program(XVFB_RUN_EXECUTABLE xvfb-run)
+    if(PYTHON3_EXECUTABLE AND XVFB_RUN_EXECUTABLE)
+        add_test(
+            NAME x11-panel-properties
+            COMMAND "${XVFB_RUN_EXECUTABLE}" -a "${PYTHON3_EXECUTABLE}" -s
+                    "${CMAKE_SOURCE_DIR}/tests/x11-panel-properties.py" "${NOBOX_PANEL_EXECUTABLE}"
+        )
+        set_tests_properties(x11-panel-properties PROPERTIES LABELS integration
+                             SKIP_RETURN_CODE 77 TIMEOUT 20)
+    endif()
 endif()
 if(TARGET nobox-xsmp)
     add_test(

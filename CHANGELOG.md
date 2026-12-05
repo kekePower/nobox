@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-05
+
+### Changed
+
+- The X11 panel now follows desktop and task property changes. Clock ticks
+  read no window properties, and a title change reads only the two title
+  properties of that client. Cached labels fit the X11 renderer's 255-glyph
+  limit. The panel crate advances to 0.3.3.
+
 ## [0.3.8] - 2026-12-05
 
 ### Changed
@@ -349,7 +358,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Initial public release with the feature-complete X11 baseline.
 
-[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/kekePower/nobox/releases/tag/v0.3.9
 [0.3.8]: https://github.com/kekePower/nobox/releases/tag/v0.3.8
 [0.3.7]: https://github.com/kekePower/nobox/releases/tag/v0.3.7
 [0.3.6]: https://github.com/kekePower/nobox/releases/tag/v0.3.6

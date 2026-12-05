@@ -397,13 +397,16 @@ def pager_profile(d, samples):
         )
 
 
-def traffic_profile(d, seconds):
+def traffic_profile(d, seconds, clients):
     """Count core X11 requests separately from the CPU/idle measurement."""
     with manager(d, "nobox", panel=True) as (wm, owner, _):
         _, panel = wait_for(lambda: panel_info(d, wm), "panel")
-        w = window(d, "terminal", 150, 100)
+        windows = [window(d, f"initial title {i}", 150, 100) for i in range(clients)]
+        w = windows[-1]
         d.sync()
         wait_for(lambda: d.get_input_focus().focus == w, "focused terminal")
+        count_atom = d.intern_atom("_NOBOX_PANEL_TASK_COUNT")
+        wait_for(lambda: prop(panel, count_atom) == [clients], "panel task list")
         owners = {}
         for c in d.res_query_clients().clients:
             for name, xid in [("wm", owner.id), ("panel", panel.id)]:
@@ -425,6 +428,7 @@ def traffic_profile(d, seconds):
         for changing in (False, True):
             with closing(display.Display()) as reader:
                 counts = {name: Counter() for name in owners.values()}
+                property_reads = {name: Counter() for name in owners.values()}
                 ready = threading.Event()
 
                 def receive(reply):
@@ -447,7 +451,14 @@ def traffic_profile(d, seconds):
                                 )
                             if not units or offset + units * 4 > len(data):
                                 raise RuntimeError("invalid X RECORD request length")
-                            counts[owners[reply.id_base]][data[offset]] += 1
+                            owner_name = owners[reply.id_base]
+                            opcode = data[offset]
+                            counts[owner_name][opcode] += 1
+                            if opcode == 20:  # GetProperty
+                                atom = int.from_bytes(
+                                    data[offset + 8 : offset + 12], endian
+                                )
+                                property_reads[owner_name][atom] += 1
                             offset += units * 4
 
                 ctx = d.record_create_context(0, list(owners), [request_range])
@@ -472,14 +483,118 @@ def traffic_profile(d, seconds):
                         "traffic",
                         titles=changing,
                         process=name,
+                        clients=clients,
                         seconds=seconds,
                         get_property=opcodes[20],
+                        reads_by_atom={
+                            d.get_atom_name(atom): n
+                            for atom, n in property_reads[name].items()
+                        },
                         change_property=opcodes[18],
                         draw_requests=sum(opcodes[i] for i in range(61, 78)),
                         core_requests=sum(opcodes.values()),
                     )
-        w.destroy()
+        for window_to_close in windows:
+            window_to_close.destroy()
         d.sync()
+
+
+def panel_memory_profile(d, mode):
+    """Supply the panel with an EWMH list on the private display, without a WM."""
+    root = d.screen().root
+    listed = d.intern_atom("_NET_CLIENT_LIST")
+    count = d.intern_atom("_NOBOX_PANEL_TASK_COUNT")
+    workspace = d.intern_atom("_NET_WM_DESKTOP")
+    path = Path(os.environ["NOBOX_CONFIG_FILE"])
+    path.write_text(
+        '[panel]\nenabled = true\nitems = ["tasks"]\nclock_format = "fixed"\n'
+        '[theme]\nfont = "fixed"\n'
+    )
+    binary = Path(os.environ["NOBOX_PROFILE_BIN"]) / "nobox-panel"
+
+    def new_clients(n):
+        return [
+            root.create_window(
+                0, 0, 1, 1, 0, X.CopyFromParent, X.InputOutput, X.CopyFromParent
+            )
+            for _ in range(n)
+        ]
+
+    def find_panel():
+        return next(
+            (
+                w
+                for w in root.query_tree().children
+                if w.get_wm_class() == ("nobox-panel", "Nobox-panel")
+            ),
+            None,
+        )
+
+    with process([binary, "--backend", "x11", "--config", path]) as child:
+        panel = wait_for(find_panel, "standalone panel")
+
+        def wait_count(n):
+            wait_for(lambda: prop(panel, count) == [n], f"{n} panel tasks")
+
+        def publish(windows):
+            root.change_property(listed, Xatom.WINDOW, 32, [w.id for w in windows])
+            d.flush()
+            wait_count(len(windows))
+
+        def sample(phase, **fields):
+            emit(
+                mode,
+                phase=phase,
+                panel=usage(child.pid),
+                xres=resources(d, panel.id),
+                **fields,
+            )
+
+        wait_count(0)
+        if mode == "panel-footprint":
+            sample("empty")
+            windows = new_clients(512)
+            for size in (80, 4096):
+                for i, w in enumerate(windows):
+                    w.set_wm_name(f"{i:05d}" + "x" * (size - 5))
+                publish(windows)
+                time.sleep(2.2)  # Include periodic redraws of the polling baseline.
+                sample("visible", title_bytes=size)
+                for w in windows:
+                    w.change_property(workspace, Xatom.CARDINAL, 32, [1])
+                wait_count(0)
+                sample("off_workspace", title_bytes=size)
+                publish([])
+                for w in windows:
+                    w.delete_property(workspace)
+                d.sync()
+                time.sleep(1.2)
+                sample("unlisted", title_bytes=size)
+            for w in windows:
+                w.destroy()
+        else:
+            seen = set()
+            watches = X.PropertyChangeMask | X.StructureNotifyMask
+            for cycle in range(1, 129):
+                windows = new_clients(64)
+                for i, w in enumerate(windows):
+                    seen.add(w.id)
+                    w.set_wm_name(f"cycle {cycle} window {i}")
+                publish(windows)
+                publish([])
+                for w in windows:
+                    if w.get_attributes().all_event_masks & watches:
+                        raise RuntimeError(
+                            "unlisted window retained a panel subscription"
+                        )
+                    w.destroy()
+                d.sync()
+                if cycle in (1, 16, 32, 64, 128):
+                    sample("drained", cycle=cycle, distinct_window_ids=len(seen))
+        panel.destroy()
+        d.sync()
+        if child.wait(timeout=5) != 0:
+            raise RuntimeError("standalone panel did not exit cleanly")
 
 
 def update_soak_report(path, first, last, hours, complete):
@@ -655,15 +770,37 @@ def soak(d, hours, interval, server_pid, report):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["focus", "pager", "idle", "traffic", "soak"])
+    parser.add_argument(
+        "mode",
+        choices=[
+            "focus",
+            "pager",
+            "idle",
+            "traffic",
+            "panel-footprint",
+            "panel-churn",
+            "soak",
+        ],
+    )
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument(
+        "--clients",
+        type=int,
+        help="resident application windows in traffic mode (default 1)",
+    )
     parser.add_argument("--hours", type=float, default=48)
     parser.add_argument("--interval", type=float, default=300)
     parser.add_argument(
         "--report", type=Path, help="write a rolling Markdown report in soak mode"
     )
     args = parser.parse_args()
+    if args.clients is not None and (
+        args.mode != "traffic" or not 1 <= args.clients <= 4095
+    ):
+        parser.error(
+            "--clients requires traffic mode and 1 to 4095 application windows"
+        )
     if not math.isfinite(args.hours) or not math.isfinite(args.interval):
         parser.error("duration and interval must be finite")
     if min(args.samples, args.seconds, args.hours, args.interval) <= 0:
@@ -688,7 +825,9 @@ def main():
         elif args.mode == "pager":
             pager_profile(d, args.samples)
         elif args.mode == "traffic":
-            traffic_profile(d, args.seconds)
+            traffic_profile(d, args.seconds, args.clients or 1)
+        elif args.mode in ("panel-footprint", "panel-churn"):
+            panel_memory_profile(d, args.mode)
         else:
             try:
                 soak(d, args.hours, args.interval, server_pid, args.report)

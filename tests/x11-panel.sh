@@ -237,15 +237,20 @@ fi
 
 # Task order follows _NET_CLIENT_LIST; select its first non-panel client.
 first_window=
+second_window=
 for candidate in $(DISPLAY="$display" xprop -root _NET_CLIENT_LIST 2>/dev/null |
     grep -o '0x[0-9a-fA-F]*'); do
     if ! DISPLAY="$display" xprop -id "$candidate" WM_CLASS 2>/dev/null |
         grep -qi 'nobox-panel'; then
-        first_window=$candidate
-        break
+        if [[ -z "$first_window" ]]; then
+            first_window=$candidate
+        else
+            second_window=$candidate
+            break
+        fi
     fi
 done
-if [[ -z "$first_window" ]]; then
+if [[ -z "$second_window" ]]; then
     echo "panel task test client did not become managed" >&2
     exit 1
 fi
@@ -263,8 +268,23 @@ if ! grep -qi "$first_window" <<<"$active"; then
     exit 1
 fi
 
-# Allow the panel to repaint the task as active before testing toggle-iconify.
+# Allow the panel to repaint the task as active before testing wheel cycling.
 sleep 0.3
+for button in 5 4; do
+    expected=$second_window
+    if [[ $button == 4 ]]; then expected=$first_window; fi
+    DISPLAY="$display" "$test_dir/pointer-gesture" "$panel_window" "$button" click 150 14 0 0
+    for _ in $(seq 1 50); do
+        active=$(DISPLAY="$display" xprop -root _NET_ACTIVE_WINDOW)
+        if grep -qi "$expected" <<<"$active"; then break; fi
+        sleep 0.05
+    done
+    if ! grep -qi "$expected" <<<"$active"; then
+        echo "task wheel button $button did not activate $expected: $active" >&2
+        exit 1
+    fi
+done
+sleep 0.1
 
 # Tint2-style left click toggles the active task into the iconic state.
 DISPLAY="$display" "$test_dir/pointer-gesture" "$panel_window" 1 click 150 14 0 0

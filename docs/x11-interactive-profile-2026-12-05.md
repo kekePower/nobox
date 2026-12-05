@@ -93,4 +93,49 @@ Pass `-- --rectangles` to the placement replay to compare exact coordinates acro
 
 ## Verification
 
-The check preset passed 491 Rust test executions. The first development CTest run passed 76 of 77 cases. The XWayland lifecycle case timed out transferring a drag-and-drop payload and passed on its isolated rerun. The release-build X11 panel, placement and XWayland lifecycle cases also passed.
+The check preset passed 491 Rust test executions. The first development CTest run passed 75 of 77 cases and skipped the Chromium accessibility probe because the configured browser was unavailable. The XWayland lifecycle case timed out transferring a drag-and-drop payload and passed on its isolated rerun. The release-build X11 panel, placement and XWayland lifecycle cases also passed.
+
+## Panel property cache in v0.3.9
+
+A seconds clock now advances with **zero X11 property reads**, with either one or 32 application windows open. The previous panel read five properties from the root and five more from every listed window, including its own dock. The new panel subscribes before reading a client's initial state. Workspace and focus changes refresh the corresponding root properties. A title change reads the preferred UTF-8 name and the legacy fallback from the affected window.
+
+| Ten-second workload | Panel property reads before → after | Panel property writes before → after |
+|---|---:|---:|
+| One window, static | 150 → 0 | 40 → 10 |
+| One window, ten title changes | 135 → 20 | 36 → 9 |
+| 32 windows, static | 1,530 → 0 | 36 → 10 |
+| 32 windows, ten title changes | 1,700 → 20 | 40 → 9 |
+
+The release-build X RECORD trace began after the expected task count appeared. Each interval included nine or ten clock changes depending on its start time. All 20 reads in each revised title workload were name reads. The panel publishes its diagnostic clock when the formatted value changes and its diagnostic counts when their values change. It still paints the full panel when the seconds change.
+
+Over a separate 20-second interval with one static window and no seat subscription, panel voluntary context switches fell from 141 to 20. With one title change per second they fell from 144 to 41. Panel CPU deltas were below the host's 10 ms measurement resolution in these samples. On the revised build, 100 workspace-pager clicks reached the published desktop selection in 0.125 ms at the median and 0.205 ms at p99.
+
+### Memory and client lifetime
+
+A panel needs to notice when a hidden task becomes visible. It keeps watching listed clients across workspace, type and skip-taskbar changes, then releases the subscription when a client leaves the list. It keeps at most the first 255 characters of each task title, the limit of the core X11 text request. Removing a UTF-8 title restores the legacy title.
+
+The footprint probe listed 512 windows on a private Xvfb server, moved them to another workspace and cleared the list while keeping the windows alive. The same panel process then repeated the sequence with longer titles. Values are private dirty KiB for one release process per build. The revised executable was synced before sampling.
+
+| 512-window workload | Visible before → after | Off-workspace before → after | Unlisted before → after |
+|---|---:|---:|---:|
+| 80-byte ASCII titles | 908 → 832 | 960 → 980 | 960 → 980 |
+| 4,096-byte ASCII titles | 4,936 → 1,372 | 4,828 → 1,480 | 4,828 → 1,480 |
+
+The short-title run used 20 KiB more after the windows moved off the current workspace. While the 512 windows were listed, XRes reported 513 resources of type `OTHER CLIENT` on the panel connection, up from one on the empty display. This returned to one when the list cleared. The polling baseline held one throughout.
+
+A separate panel instance handled 128 batches of 64 windows without a restart. All 8,192 listings released their event subscriptions before the windows were destroyed. Private dirty memory measured 384 KiB after batch one and 396 KiB at batches 16, 32, 64 and 128. Each checkpoint had four open descriptors, one thread and identical XRes counts. Memcheck repeated the workload on a debug build and observed a clean exit with zero bytes definitely, indirectly or possibly lost, 548 bytes still reachable and zero errors. A mixed Nobox session also completed 90 panel/seat/clipboard/screenshot/output cycles. Manager and panel XRes counts matched their first drained sample at all 90 checkpoints. Manager private dirty memory grew by 104 KiB in this short run. The separate 48-hour run started with the pinned v0.3.8 binaries.
+
+### Reproduce the panel measurements
+
+Run the traffic probe against each release build. Set `NOBOX_PROFILE_BIN` to its binary directory. The JSON includes a breakdown of reads by atom. The nested regression also exercises property deletion, title fallback, task order, workspace labels, wheel cycling and client destruction. A separate Openbox 3.6.1 smoke test verified title refresh, adding and removing skip-taskbar, and task removal after window destruction.
+
+```sh
+tools/x11-interactive-profile.sh traffic --seconds 10 --clients 1
+tools/x11-interactive-profile.sh traffic --seconds 10 --clients 32
+tools/x11-interactive-profile.sh panel-footprint
+tools/x11-interactive-profile.sh panel-churn
+tools/x11-interactive-profile.sh idle --seconds 20
+/usr/bin/ctest --test-dir build/release -R '^x11-panel' --output-on-failure
+```
+
+The v0.3.9 check preset passed 493 Rust test executions. The development CTest run passed 77 cases. It skipped the Chromium accessibility probe because its configured browser was unavailable. Both X11 panel cases also passed on the final debug and release builds.

@@ -66,6 +66,8 @@ workspaces and have a configurable maximum width. Left click activates a task
 or minimizes the active task, right click requests a normal EWMH close, and the
 wheel cycles tasks. Urgent and iconified windows are visually distinct. The
 clock accepts a validated, single-line `strftime` format such as `%a %H:%M`.
+On X11 the panel follows workspace, focus and task changes as they arrive.
+Its clock can advance without querying the window manager or its clients.
 Reconfigure replaces only the panel after its replacement has committed a
 drawable surface, and panel failure never terminates the window manager. The
 Wayland frontend uses standard workspace state and wlr output membership for

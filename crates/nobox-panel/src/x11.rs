@@ -1,6 +1,7 @@
 //! X11/EWMH frontend for the optional panel.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
     io::{self, Write as _},
     process::{Command, Stdio},
@@ -74,11 +75,14 @@ struct HitTarget {
     action: PanelAction,
 }
 
+// Core X11 ImageText8 carries at most 255 glyphs per label.
+const MAX_LABEL_CHARS: u8 = u8::MAX;
+
 #[derive(Debug, Eq, PartialEq)]
 struct Task {
     window: Window,
-    title: String,
-    active: bool,
+    title: Box<str>,
+    desktop: Option<u32>,
     urgent: bool,
     iconified: bool,
 }
@@ -90,16 +94,70 @@ enum ButtonStyle {
     Urgent,
 }
 
-/// Everything a repaint depends on; repainting identical content is skipped.
-#[derive(Debug, Eq, PartialEq)]
-struct PanelContent {
+#[derive(Default)]
+struct Desktop {
     current: u32,
     count: u32,
     names: Vec<String>,
-    tasks: Vec<Task>,
-    clock: String,
-    width: u16,
-    height: u16,
+    active: Option<Window>,
+    // The EWMH order also determines the click targets. Keep watching listed
+    // windows that are currently filtered out: their type or state can change.
+    clients: Vec<Window>,
+    tasks: BTreeMap<Window, Option<Task>>,
+}
+
+impl Desktop {
+    fn visible_tasks(&self, scope: PanelTaskScope) -> Vec<&Task> {
+        self.clients
+            .iter()
+            .filter_map(|w| self.tasks.get(w)?.as_ref())
+            .filter(|t| {
+                scope != PanelTaskScope::CurrentWorkspace
+                    || t.desktop
+                        .is_none_or(|workspace| workspace == self.current || workspace == u32::MAX)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskUpdate {
+    Title,
+    All,
+}
+
+#[derive(Default)]
+struct Updates {
+    root: BTreeSet<Atom>,
+    clients: BTreeMap<Window, TaskUpdate>,
+}
+
+impl Atoms {
+    fn desktop_properties(&self) -> [Atom; 5] {
+        [
+            self._NET_CURRENT_DESKTOP,
+            self._NET_NUMBER_OF_DESKTOPS,
+            self._NET_DESKTOP_NAMES,
+            self._NET_ACTIVE_WINDOW,
+            self._NET_CLIENT_LIST,
+        ]
+    }
+
+    fn task_update(&self, atom: Atom) -> Option<TaskUpdate> {
+        if atom == self._NET_WM_NAME || atom == Atom::from(AtomEnum::WM_NAME) {
+            Some(TaskUpdate::Title)
+        } else if [
+            self._NET_WM_DESKTOP,
+            self._NET_WM_STATE,
+            self._NET_WM_WINDOW_TYPE,
+        ]
+        .contains(&atom)
+        {
+            Some(TaskUpdate::All)
+        } else {
+            None
+        }
+    }
 }
 
 struct Panel {
@@ -116,7 +174,8 @@ struct Panel {
     character_width: u16,
     targets: Vec<HitTarget>,
     launchers: Vec<DesktopApplication>,
-    drawn: Option<PanelContent>,
+    published_counts: Option<(u32, usize)>,
+    published_clock: Option<String>,
 }
 
 pub(super) fn run(display: Option<&str>, config: Config, ready: bool) -> Result<()> {
@@ -215,11 +274,15 @@ impl Panel {
             character_width,
             targets: Vec::new(),
             launchers,
-            drawn: None,
+            published_counts: None,
+            published_clock: None,
         })
     }
 
     fn run(mut self) -> Result<()> {
+        let mut desktop = Desktop::default();
+        let mut updates = Updates::default();
+        updates.root.extend(self.atoms.desktop_properties());
         let mut redraw = true;
         let mut repaint = true;
         let mut last_redraw = Instant::now();
@@ -254,19 +317,49 @@ impl Panel {
                         repaint = true;
                     }
                     Event::ButtonPress(event) if event.event == self.window => {
-                        self.activate_at(event.event_x, event.detail, event.time)?;
+                        self.activate_at(&desktop, event.event_x, event.detail, event.time)?;
                     }
                     Event::Expose(event) if event.window == self.window => {
                         redraw = true;
                         repaint = true;
                     }
-                    Event::PropertyNotify(event) if event.window == self.root => redraw = true,
+                    Event::PropertyNotify(event)
+                        if event.window == self.root
+                            && self.atoms.desktop_properties().contains(&event.atom) =>
+                    {
+                        updates.root.insert(event.atom);
+                    }
+                    Event::PropertyNotify(event) if desktop.tasks.contains_key(&event.window) => {
+                        match self.atoms.task_update(event.atom) {
+                            Some(TaskUpdate::Title) => {
+                                updates
+                                    .clients
+                                    .entry(event.window)
+                                    .or_insert(TaskUpdate::Title);
+                            }
+                            Some(TaskUpdate::All) => {
+                                updates.clients.insert(event.window, TaskUpdate::All);
+                            }
+                            None => {}
+                        }
+                    }
+                    Event::DestroyNotify(event)
+                        if desktop.tasks.remove(&event.window).is_some() =>
+                    {
+                        // A window ID can be reused before the next list refresh.
+                        updates.root.insert(self.atoms._NET_CLIENT_LIST);
+                        repaint = true;
+                    }
                     _ => {}
                 }
                 next = self.connection.poll_for_event()?;
             }
+            if !updates.root.is_empty() || !updates.clients.is_empty() {
+                repaint |= self.refresh_desktop(&mut desktop, &mut updates)?;
+                redraw |= repaint;
+            }
             if redraw || last_redraw.elapsed() >= Duration::from_secs(1) {
-                self.draw(repaint)?;
+                self.draw(&desktop, repaint)?;
                 redraw = false;
                 repaint = false;
                 last_redraw = Instant::now();
@@ -274,45 +367,101 @@ impl Panel {
         }
     }
 
-    fn draw(&mut self, repaint: bool) -> Result<()> {
-        let current = read_cardinal(&self.connection, self.root, self.atoms._NET_CURRENT_DESKTOP)?
-            .unwrap_or(0);
-        let count = read_cardinal(
-            &self.connection,
-            self.root,
-            self.atoms._NET_NUMBER_OF_DESKTOPS,
-        )?
-        .unwrap_or(1)
-        .clamp(1, 256);
-        let names = read_desktop_names(&self.connection, self.root, &self.atoms, count)?;
-        let tasks = if self.config.panel.show_tasks {
-            self.read_tasks(current)?
-        } else {
-            Vec::new()
-        };
+    fn refresh_desktop(&self, desktop: &mut Desktop, updates: &mut Updates) -> Result<bool> {
+        let atoms = &self.atoms;
+        let mut changed = false;
+        if updates.root.contains(&atoms._NET_CURRENT_DESKTOP) {
+            let current = read_cardinal(&self.connection, self.root, atoms._NET_CURRENT_DESKTOP)?
+                .unwrap_or(0);
+            changed |= current != desktop.current;
+            desktop.current = current;
+        }
+        if updates.root.contains(&atoms._NET_NUMBER_OF_DESKTOPS) {
+            let count = read_cardinal(&self.connection, self.root, atoms._NET_NUMBER_OF_DESKTOPS)?
+                .unwrap_or(1)
+                .clamp(1, 256);
+            if count != desktop.count {
+                desktop.count = count;
+                updates.root.insert(atoms._NET_DESKTOP_NAMES);
+                changed = true;
+            }
+        }
+        if updates.root.contains(&atoms._NET_DESKTOP_NAMES) {
+            let names = read_desktop_names(&self.connection, self.root, atoms, desktop.count)?;
+            changed |= names != desktop.names;
+            desktop.names = names;
+        }
+        if self.config.panel.show_tasks {
+            if updates.root.contains(&atoms._NET_ACTIVE_WINDOW) {
+                let active = read_window(&self.connection, self.root, atoms._NET_ACTIVE_WINDOW)?;
+                changed |= active != desktop.active;
+                desktop.active = active;
+            }
+            if updates.root.contains(&atoms._NET_CLIENT_LIST) {
+                changed |= self.refresh_client_list(desktop, &mut updates.clients)?;
+            }
+            updates.clients.retain(|w, _| desktop.tasks.contains_key(w));
+            changed |= self.refresh_tasks(desktop, &updates.clients)?;
+        }
+        updates.root.clear();
+        updates.clients.clear();
+        Ok(changed)
+    }
+
+    fn refresh_client_list(
+        &self,
+        desktop: &mut Desktop,
+        dirty: &mut BTreeMap<Window, TaskUpdate>,
+    ) -> Result<bool> {
+        let mut clients = read_windows(&self.connection, self.root, self.atoms._NET_CLIENT_LIST)?;
+        clients.retain(|&w| w != self.window && w != self.root && w != 0);
+        let listed: BTreeSet<_> = clients.iter().copied().collect();
+        let mut subscriptions = Vec::new();
+        for &w in desktop.tasks.keys().filter(|w| !listed.contains(w)) {
+            subscriptions.push((
+                w,
+                self.connection.change_window_attributes(
+                    w,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                )?,
+            ));
+        }
+        desktop.tasks.retain(|w, _| listed.contains(w));
+        for w in listed {
+            if let std::collections::btree_map::Entry::Vacant(slot) = desktop.tasks.entry(w) {
+                subscriptions.push((
+                    w,
+                    self.connection.change_window_attributes(
+                        w,
+                        &ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                    )?,
+                ));
+                slot.insert(None);
+                dirty.insert(w, TaskUpdate::All);
+            }
+        }
+        let changed = clients != desktop.clients;
+        desktop.clients = clients;
+        // Select before sampling so a concurrent property update is either
+        // included in the reply or waiting in our event queue.
+        for (window, cookie) in subscriptions {
+            if optional_client_reply(cookie.check())?.is_none() {
+                desktop.tasks.remove(&window);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn draw(&mut self, desktop: &Desktop, repaint: bool) -> Result<()> {
         let clock = Local::now()
             .format(&self.config.panel.clock_format)
             .to_string();
-        let content = PanelContent {
-            current,
-            count,
-            names,
-            tasks,
-            clock,
-            width: self.width,
-            height: self.height,
-        };
-        if !repaint && self.drawn.as_ref() == Some(&content) {
+        let clock_changed = self.published_clock.as_ref() != Some(&clock);
+        if !clock_changed && !repaint {
             return Ok(());
         }
-        let PanelContent {
-            current,
-            count,
-            ref names,
-            ref tasks,
-            ref clock,
-            ..
-        } = content;
+        let tasks = desktop.visible_tasks(self.config.panel.task_scope);
 
         self.set_gc_foreground(self.config.panel.background.pixel())?;
         self.connection.poly_fill_rectangle(
@@ -327,79 +476,100 @@ impl Panel {
         )?;
         self.targets.clear();
 
-        self.draw_items(current, count, names, tasks, clock)?;
+        self.draw_items(desktop, &tasks, &clock)?;
 
-        self.connection.change_property32(
-            PropMode::REPLACE,
-            self.window,
-            self.atoms._NOBOX_PANEL_WORKSPACE_COUNT,
-            AtomEnum::CARDINAL,
-            &[count],
-        )?;
-        self.connection.change_property32(
-            PropMode::REPLACE,
-            self.window,
-            self.atoms._NOBOX_PANEL_LAUNCHER_COUNT,
-            AtomEnum::CARDINAL,
-            &[u32::try_from(self.launchers.len()).unwrap_or(u32::MAX)],
-        )?;
-        self.connection.change_property32(
-            PropMode::REPLACE,
-            self.window,
-            self.atoms._NOBOX_PANEL_TASK_COUNT,
-            AtomEnum::CARDINAL,
-            &[u32::try_from(tasks.len()).unwrap_or(u32::MAX)],
-        )?;
-        self.connection.change_property8(
-            PropMode::REPLACE,
-            self.window,
-            self.atoms._NOBOX_PANEL_CLOCK,
-            self.atoms.UTF8_STRING,
-            clock.as_bytes(),
-        )?;
+        let counts = (desktop.count, tasks.len());
+        if self.published_counts.is_none_or(|old| old.0 != counts.0) {
+            self.connection.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms._NOBOX_PANEL_WORKSPACE_COUNT,
+                AtomEnum::CARDINAL,
+                &[counts.0],
+            )?;
+        }
+        if self.published_counts.is_none() {
+            self.connection.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms._NOBOX_PANEL_LAUNCHER_COUNT,
+                AtomEnum::CARDINAL,
+                &[u32::try_from(self.launchers.len()).unwrap_or(u32::MAX)],
+            )?;
+        }
+        if self.published_counts.is_none_or(|old| old.1 != counts.1) {
+            self.connection.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms._NOBOX_PANEL_TASK_COUNT,
+                AtomEnum::CARDINAL,
+                &[u32::try_from(counts.1).unwrap_or(u32::MAX)],
+            )?;
+        }
+        self.published_counts = Some(counts);
+        if clock_changed {
+            self.connection.change_property8(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms._NOBOX_PANEL_CLOCK,
+                self.atoms.UTF8_STRING,
+                clock.as_bytes(),
+            )?;
+            self.published_clock = Some(clock);
+        }
         self.connection.flush()?;
-        self.drawn = Some(content);
         Ok(())
     }
 
-    fn read_tasks(&self, current: u32) -> Result<Vec<Task>> {
-        let active = read_window(&self.connection, self.root, self.atoms._NET_ACTIVE_WINDOW)?;
-        let clients = read_windows(&self.connection, self.root, self.atoms._NET_CLIENT_LIST)?;
+    fn refresh_tasks(
+        &self,
+        model: &mut Desktop,
+        clients: &BTreeMap<Window, TaskUpdate>,
+    ) -> Result<bool> {
         // Issue every per-window request first so the replies arrive in one
         // pipelined batch instead of one blocking round trip per property.
-        let mut pending = Vec::with_capacity(clients.len().min(4096));
-        for window in clients.into_iter().take(4096) {
-            let desktop = self.connection.get_property(
-                false,
-                window,
-                self.atoms._NET_WM_DESKTOP,
-                AtomEnum::CARDINAL,
-                0,
-                1,
-            )?;
-            let states = self.connection.get_property(
-                false,
-                window,
-                self.atoms._NET_WM_STATE,
-                AtomEnum::ATOM,
-                0,
-                256,
-            )?;
-            let types = self.connection.get_property(
-                false,
-                window,
-                self.atoms._NET_WM_WINDOW_TYPE,
-                AtomEnum::ATOM,
-                0,
-                256,
-            )?;
+        let mut pending = Vec::with_capacity(clients.len());
+        for (&window, &update) in clients {
+            if update == TaskUpdate::Title && !matches!(model.tasks.get(&window), Some(Some(_))) {
+                continue;
+            }
+            let details = if update == TaskUpdate::All {
+                let desktop = self.connection.get_property(
+                    false,
+                    window,
+                    self.atoms._NET_WM_DESKTOP,
+                    AtomEnum::CARDINAL,
+                    0,
+                    1,
+                )?;
+                let states = self.connection.get_property(
+                    false,
+                    window,
+                    self.atoms._NET_WM_STATE,
+                    AtomEnum::ATOM,
+                    0,
+                    256,
+                )?;
+                let types = self.connection.get_property(
+                    false,
+                    window,
+                    self.atoms._NET_WM_WINDOW_TYPE,
+                    AtomEnum::ATOM,
+                    0,
+                    256,
+                )?;
+                Some((desktop, states, types))
+            } else {
+                None
+            };
+            // GetProperty counts four-byte units, enough for one UTF-8 scalar each.
             let name = self.connection.get_property(
                 false,
                 window,
                 self.atoms._NET_WM_NAME,
                 self.atoms.UTF8_STRING,
                 0,
-                1024,
+                u32::from(MAX_LABEL_CHARS),
             )?;
             let fallback_name = self.connection.get_property(
                 false,
@@ -407,63 +577,54 @@ impl Panel {
                 AtomEnum::WM_NAME,
                 AtomEnum::ANY,
                 0,
-                1024,
+                u32::from(MAX_LABEL_CHARS),
             )?;
-            pending.push((window, desktop, states, types, name, fallback_name));
+            pending.push((window, details, name, fallback_name));
         }
-        let mut tasks = Vec::new();
-        for (window, desktop, states, types, name, fallback_name) in pending {
+        let mut changed = false;
+        for (window, details, name, fallback_name) in pending {
+            let name = optional_client_reply(name.reply())?;
+            let fallback_name = optional_client_reply(fallback_name.reply())?;
+            let title = name
+                .zip(fallback_name)
+                .map(|(name, fallback)| task_title(name.value, fallback.value, window));
+            let Some((desktop, states, types)) = details else {
+                if let (Some(Some(task)), Some(title)) = (model.tasks.get_mut(&window), title) {
+                    changed |= title != task.title;
+                    task.title = title;
+                }
+                continue;
+            };
             let desktop = optional_client_reply(desktop.reply())?;
             let states = optional_client_reply(states.reply())?;
             let types = optional_client_reply(types.reply())?;
-            let name = optional_client_reply(name.reply())?;
-            let fallback_name = optional_client_reply(fallback_name.reply())?;
-            let (Some(desktop), Some(states), Some(types), Some(name), Some(fallback_name)) =
-                (desktop, states, types, name, fallback_name)
-            else {
-                continue;
+            let task = match (desktop, states, types, title) {
+                (Some(desktop), Some(states), Some(types), Some(title)) => {
+                    let states = states.value32().map_or_else(Vec::new, Iterator::collect);
+                    let is_dock = types.value32().is_some_and(|mut values| {
+                        values.any(|atom| atom == self.atoms._NET_WM_WINDOW_TYPE_DOCK)
+                    });
+                    (!is_dock && !states.contains(&self.atoms._NET_WM_STATE_SKIP_TASKBAR)).then(
+                        || Task {
+                            window,
+                            desktop: desktop.value32().and_then(|mut values| values.next()),
+                            title,
+                            urgent: states.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION),
+                            iconified: states.contains(&self.atoms._NET_WM_STATE_HIDDEN),
+                        },
+                    )
+                }
+                _ => None,
             };
-            let desktop = desktop
-                .value32()
-                .and_then(|mut values| values.next())
-                .unwrap_or(current);
-            if self.config.panel.task_scope == PanelTaskScope::CurrentWorkspace
-                && desktop != current
-                && desktop != u32::MAX
-            {
-                continue;
-            }
-            let states = states.value32().map_or_else(Vec::new, Iterator::collect);
-            if states.contains(&self.atoms._NET_WM_STATE_SKIP_TASKBAR) {
-                continue;
-            }
-            if types.value32().is_some_and(|mut atoms| {
-                atoms.any(|atom| atom == self.atoms._NET_WM_WINDOW_TYPE_DOCK)
-            }) {
-                continue;
-            }
-            let title = text_from_bytes(name.value)
-                .or_else(|| text_from_bytes(fallback_name.value))
-                .unwrap_or_else(|| format!("{window:#x}"));
-            tasks.push(Task {
-                window,
-                title,
-                active: active == Some(window),
-                urgent: states.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION),
-                iconified: states.contains(&self.atoms._NET_WM_STATE_HIDDEN),
-            });
+            changed |= model.tasks.get(&window) != Some(&task);
+            model.tasks.insert(window, task);
         }
-        Ok(tasks)
+        Ok(changed)
     }
 
-    fn draw_items(
-        &mut self,
-        current: u32,
-        count: u32,
-        names: &[String],
-        tasks: &[Task],
-        clock: &str,
-    ) -> Result<()> {
+    fn draw_items(&mut self, desktop: &Desktop, tasks: &[&Task], clock: &str) -> Result<()> {
+        let count = desktop.count;
+        let names = &desktop.names;
         let items = self.visible_items(tasks);
         let padding = i16::try_from(self.config.panel.padding).unwrap_or(i16::MAX);
         let spacing = i16::try_from(self.config.panel.spacing).unwrap_or(i16::MAX);
@@ -524,7 +685,7 @@ impl Panel {
                             }
                         };
                         let width = self.text_button_width(label, 28, 120);
-                        let style = if index == current {
+                        let style = if index == desktop.current {
                             ButtonStyle::Active
                         } else {
                             ButtonStyle::Normal
@@ -551,24 +712,26 @@ impl Panel {
                         }
                         let style = if task.urgent {
                             ButtonStyle::Urgent
-                        } else if task.active {
+                        } else if desktop.active == Some(task.window) {
                             ButtonStyle::Active
                         } else {
                             ButtonStyle::Normal
                         };
+                        let iconified_label;
                         let label = if task.iconified {
-                            format!("[{}]", task.title)
+                            iconified_label = format!("[{}]", task.title);
+                            &iconified_label
                         } else {
-                            task.title.clone()
+                            task.title.as_ref()
                         };
                         self.draw_button(
                             x,
                             each,
-                            &label,
+                            label,
                             style,
                             PanelAction::Task {
                                 window: task.window,
-                                active: task.active,
+                                active: desktop.active == Some(task.window),
                             },
                         )?;
                         x = x.saturating_add(each);
@@ -591,7 +754,7 @@ impl Panel {
         Ok(())
     }
 
-    fn visible_items(&self, tasks: &[Task]) -> Vec<PanelItem> {
+    fn visible_items(&self, tasks: &[&Task]) -> Vec<PanelItem> {
         self.config
             .panel
             .items
@@ -701,7 +864,7 @@ impl Panel {
         Ok(())
     }
 
-    fn activate_at(&self, x: i16, button: u8, timestamp: u32) -> Result<()> {
+    fn activate_at(&self, desktop: &Desktop, x: i16, button: u8, timestamp: u32) -> Result<()> {
         let Some(target) = self
             .targets
             .iter()
@@ -736,7 +899,7 @@ impl Panel {
                 [timestamp, 2, 0, 0, 0],
             ),
             PanelAction::Task { .. } if button == 4 || button == 5 => {
-                return self.cycle_tasks(button == 5, timestamp);
+                return self.cycle_tasks(desktop, button == 5, timestamp);
             }
             PanelAction::Launcher(index) if button == 1 => {
                 self.launch(index);
@@ -755,22 +918,21 @@ impl Panel {
         Ok(())
     }
 
-    fn cycle_tasks(&self, forward: bool, timestamp: u32) -> Result<()> {
-        let Some(content) = self
-            .drawn
-            .as_ref()
-            .filter(|content| !content.tasks.is_empty())
-        else {
+    fn cycle_tasks(&self, desktop: &Desktop, forward: bool, timestamp: u32) -> Result<()> {
+        let tasks = desktop.visible_tasks(self.config.panel.task_scope);
+        if tasks.is_empty() {
             return Ok(());
-        };
-        let current = content.tasks.iter().position(|task| task.active);
+        }
+        let current = tasks
+            .iter()
+            .position(|task| Some(task.window) == desktop.active);
         let index = match (current, forward) {
-            (Some(index), true) => (index + 1) % content.tasks.len(),
-            (Some(0), false) | (None, false) => content.tasks.len() - 1,
+            (Some(index), true) => (index + 1) % tasks.len(),
+            (Some(0), false) | (None, false) => tasks.len() - 1,
             (Some(index), false) => index - 1,
             (None, true) => 0,
         };
-        let window = content.tasks[index].window;
+        let window = tasks[index].window;
         let message = ClientMessageEvent::new(
             32,
             window,
@@ -973,6 +1135,16 @@ fn text_from_bytes(value: Vec<u8>) -> Option<String> {
     })
 }
 
+fn task_title(name: Vec<u8>, fallback: Vec<u8>, window: Window) -> Box<str> {
+    let mut title = text_from_bytes(name)
+        .or_else(|| text_from_bytes(fallback))
+        .unwrap_or_else(|| format!("{window:#x}"));
+    if let Some((end, _)) = title.char_indices().nth(usize::from(MAX_LABEL_CHARS)) {
+        title.truncate(end);
+    }
+    title.into_boxed_str()
+}
+
 fn read_desktop_names(
     connection: &RustConnection,
     root: Window,
@@ -1008,7 +1180,7 @@ fn fit_core_text(label: &str, width: i16, character_width: u16) -> Vec<u8> {
                 b'?'
             }
         })
-        .take(capacity.min(255))
+        .take(capacity.min(usize::from(MAX_LABEL_CHARS)))
         .collect()
 }
 
@@ -1036,6 +1208,50 @@ fn panel_strut(position: PanelPosition, width: u32, height: u32) -> ([u32; 4], [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_scope_preserves_root_order_and_missing_or_sticky_desktops() {
+        let mut desktop = Desktop {
+            current: 1,
+            clients: vec![5, 4, 3, 2, 1],
+            ..Default::default()
+        };
+        for (window, workspace) in [(1, None), (2, Some(0)), (3, Some(1)), (4, Some(u32::MAX))] {
+            desktop.tasks.insert(
+                window,
+                Some(Task {
+                    window,
+                    desktop: workspace,
+                    title: "".into(),
+                    urgent: false,
+                    iconified: false,
+                }),
+            );
+        }
+        desktop.tasks.insert(5, None);
+        let ids = |scope| {
+            desktop
+                .visible_tasks(scope)
+                .into_iter()
+                .map(|t| t.window)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(PanelTaskScope::CurrentWorkspace), [4, 3, 1]);
+        assert_eq!(ids(PanelTaskScope::AllWorkspaces), [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn cached_title_preserves_the_drawable_prefix_and_fallback() {
+        let long = "🦀éx".repeat(300);
+        let cached = task_title(long.as_bytes().to_vec(), b"legacy".to_vec(), 12);
+        assert_eq!(cached.chars().count(), 255);
+        assert_eq!(
+            fit_core_text(&cached, 4000, 1),
+            fit_core_text(&long, 4000, 1)
+        );
+        assert_eq!(&*task_title(Vec::new(), b"legacy".to_vec(), 12), "legacy");
+        assert_eq!(&*task_title(Vec::new(), Vec::new(), 12), "0xc");
+    }
 
     #[test]
     fn bottom_panel_reserves_only_its_horizontal_span() {
