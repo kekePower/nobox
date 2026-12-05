@@ -510,6 +510,14 @@ if(TARGET nobox-wayland)
         LABELS "unit;wayland;install" TIMEOUT 5)
 endif()
 if(TARGET nobox-x11)
+add_test(NAME x11-client-lifetime
+    COMMAND "${CMAKE_COMMAND}" -E env ${NOBOX_CARGO_ENV}
+            "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-client-lifetime.sh"
+            "${CARGO_EXECUTABLE}" test --locked -p nobox-x11 --lib
+            -- lifecycle_tests:: --ignored --test-threads=1
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(x11-client-lifetime PROPERTIES
+    LABELS "integration;x11;agent" SKIP_RETURN_CODE 77)
 add_test(
     NAME x11-screenshot
     COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-screenshot.sh"

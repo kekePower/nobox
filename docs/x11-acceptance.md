@@ -42,7 +42,12 @@ inventory is in `openbox-compatibility.md`; the implementation checklist is in
   fullscreen clients retain their content and focus; feedback consists only of
   thin strips with empty input shapes, and `--no-flash` creates none.
   Stdout is also visually silent; complete PNG bytes match before and after
-  feedback, including restored frame-border pixels.
+  feedback, including restored frame-border pixels. Three seconds after Alt+Print,
+  focusing another client must reproduce the no-capture inactive scene.
+- The private-display client-lifetime test checks Agent Seat cleanup before
+  shadow publication and after seat shutdown, Composite redirect cleanup after
+  pixmap setup failure, font release after a failed key-grab rollback, and resize
+  edges enabled by a live policy change.
 - Screenshot feedback checks the longer 400 ms outline lifetime and sound
   delivery ordering, suppression, and missing/failing/hung-player behavior.
   Audio is stubbed so nested tests never play sounds in the login session.

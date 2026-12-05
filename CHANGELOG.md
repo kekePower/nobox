@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-05
+
+### Fixed
+
+- Release Agent Seat visibility and generation records when an X11 client
+  leaves, including short-lived windows and clients closed while the seat is
+  disabled. Subscribed observers still receive the final close event.
+- Release temporary X11 resources if Composite capture or theme reload fails.
+
+### Changed
+
+- Keep only the selected dimensions of each X11 application icon. Fixed-size
+  and borderless clients acquire resize handles when their policy allows them.
+- Release screenshot pixel and output buffers before visual and sound feedback.
+  The X11 crate advances to 0.3.7 and the screenshot crate to 0.3.4.
+
 ## [0.3.5] - 2026-11-30
 
 ### Fixed
@@ -312,7 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Initial public release with the feature-complete X11 baseline.
 
-[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/kekePower/nobox/releases/tag/v0.3.6
 [0.3.5]: https://github.com/kekePower/nobox/releases/tag/v0.3.5
 [0.3.1]: https://github.com/kekePower/nobox/releases/tag/v0.3.1
 [0.3.0]: https://github.com/kekePower/nobox/releases/tag/v0.3.0

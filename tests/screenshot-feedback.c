@@ -30,11 +30,40 @@ static Window active(Display *d, Window root) {
     return result;
 }
 
+static void activate(Display *d, Window root, Window window) {
+    XEvent msg = {0};
+    msg.xclient.type = ClientMessage;
+    msg.xclient.window = window;
+    msg.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
+    msg.xclient.format = 32;
+    msg.xclient.data.l[0] = 2;
+    XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &msg);
+    XFlush(d);
+    for (int i = 0; i < 200 && active(d, root) != window; ++i) pause_ms(10);
+    if (active(d, root) != window) {
+        fputs("focus target did not become active\n", stderr);
+        exit(1);
+    }
+    pause_ms(100);
+}
+
+static XImage *screen_pixels(Display *d, Window root) {
+    int screen = DefaultScreen(d);
+    XImage *image = XGetImage(d, root, 0, 0, DisplayWidth(d, screen), DisplayHeight(d, screen),
+                              AllPlanes, ZPixmap);
+    if (!image) exit(1);
+    return image;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2; /* binary, output filename, decorated/fullscreen */
     Display *d = XOpenDisplay(NULL);
     if (!d) return 1;
     Window root = DefaultRootWindow(d);
+    Window other = XCreateSimpleWindow(d, root, 580, 420, 75, 60, 0, 0, 0x354351);
+    XStoreName(d, other, "focus target");
+    XMapWindow(d, other);
+    activate(d, root, other);
     Window client = XCreateSimpleWindow(d, root, 100, 100, 320, 240, 0, 0, 0x245678);
     XStoreName(d, client, "screenshot feedback fixture");
     if (!strcmp(argv[3], "fullscreen")) {
@@ -69,6 +98,10 @@ int main(int argc, char **argv) {
     Window child;
     XTranslateCoordinates(d, content, root, 0, 0, &x, &y, &child);
     Atom opacity = XInternAtom(d, "_NET_WM_WINDOW_OPACITY", False);
+    activate(d, root, other);
+    XImage *inactive = screen_pixels(d, root);
+    activate(d, root, client);
+    XSync(d, True);
     FILE *baseline = tmpfile();
     if (!baseline) return 1;
     for (int mode = 0; mode < 4; ++mode) {
@@ -187,6 +220,24 @@ int main(int argc, char **argv) {
         if (ferror(capture) || (mode != 0 && fgetc(baseline) != EOF)) return 1;
         fclose(capture);
     }
+    /* Alt+Print was the last capture. Switch after the feedback has been gone
+       for several seconds and compare the entire inactive scene, edges included. */
+    pause_ms(3000);
+    activate(d, root, other);
+    for (int sample = 0; sample < 8; ++sample) {
+        XImage *after = screen_pixels(d, root);
+        for (int row = 0; row < after->height; ++row) {
+            for (int col = 0; col < after->width; ++col) {
+                if (XGetPixel(after, col, row) != XGetPixel(inactive, col, row)) {
+                    fprintf(stderr, "delayed focus change altered pixel (%d,%d)\n", col, row);
+                    return 1;
+                }
+            }
+        }
+        XDestroyImage(after);
+        pause_ms(25);
+    }
+    XDestroyImage(inactive);
     fclose(baseline);
     XCloseDisplay(d);
     puts("live content, visibility, focus, and input stayed stable for silent, outlined, and Alt+Print captures");

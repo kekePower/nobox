@@ -2493,18 +2493,6 @@ impl WindowManager {
         if self.agent_seat.is_none() {
             return;
         }
-        for client in self.agent_shadow.keys().copied().collect::<Vec<_>>() {
-            if !self.clients.contains(client) {
-                self.agent_shadow.remove(&client);
-                let identity = agent_client_id(client);
-                self.emit_agent_event(
-                    nobox_agent_wire::EventKind::ClientClosed,
-                    Some(client),
-                    |_, _| Some(nobox_agent_wire::Event::ClientClosed { client: identity }),
-                );
-                self.forget_agent_client(client);
-            }
-        }
         let settled = self.drag.is_none();
         for client in self.clients.management_order().collect::<Vec<_>>() {
             self.sync_agent_client(client, settled);
@@ -6064,41 +6052,40 @@ impl WindowManager {
             )));
         }
         let drawable_area = drawable_capture_area(area, drawable_origin)?;
-        let source = if redirect {
-            self.connection
-                .composite_redirect_window(
-                    drawable,
-                    x11rb::protocol::composite::Redirect::AUTOMATIC,
+        let read_image = |source| -> Result<_, X11Error> {
+            Ok(self
+                .connection
+                .get_image(
+                    x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+                    source,
+                    drawable_area.x,
+                    drawable_area.y,
+                    drawable_area.width,
+                    drawable_area.height,
+                    !0,
                 )?
-                .check()?;
-            let pixmap = self.connection.generate_id()?;
-            self.connection
-                .composite_name_window_pixmap(drawable, pixmap)?
-                .check()?;
-            Some(pixmap)
-        } else {
-            None
+                .reply()?)
         };
-        let result = self
-            .connection
-            .get_image(
-                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
-                source.unwrap_or(drawable),
-                drawable_area.x,
-                drawable_area.y,
-                drawable_area.width,
-                drawable_area.height,
-                !0,
-            )
-            .map(x11rb::cookie::Cookie::reply);
-        if let Some(pixmap) = source {
-            self.connection.free_pixmap(pixmap)?;
-            self.connection.composite_unredirect_window(
-                drawable,
-                x11rb::protocol::composite::Redirect::AUTOMATIC,
-            )?;
-        }
-        let reply = result??;
+        let reply = if redirect {
+            let pixmap = self.connection.generate_id()?;
+            let mode = x11rb::protocol::composite::Redirect::AUTOMATIC;
+            self.connection
+                .composite_redirect_window(drawable, mode)?
+                .check()?;
+            let captured = (|| {
+                self.connection
+                    .composite_name_window_pixmap(drawable, pixmap)?
+                    .check()?;
+                let image = read_image(pixmap);
+                self.connection.free_pixmap(pixmap)?;
+                image
+            })();
+            self.connection
+                .composite_unredirect_window(drawable, mode)?;
+            captured?
+        } else {
+            read_image(drawable)?
+        };
         let data = self.encode_png(
             drawable_area.width,
             drawable_area.height,
@@ -6285,8 +6272,20 @@ impl WindowManager {
             });
     }
 
-    /// Forgets a client that is no longer managed.
+    /// Deliver the close while observers can still see the departing identity.
     fn forget_agent_client(&mut self, client: ClientId) {
+        if self.agent_shadow.remove(&client).is_some() {
+            self.emit_agent_event(
+                nobox_agent_wire::EventKind::ClientClosed,
+                Some(client),
+                |_, _| {
+                    Some(nobox_agent_wire::Event::ClientClosed {
+                        client: agent_client_id(client),
+                    })
+                },
+            );
+        }
+        self.agent_launch_tokens.remove(&client);
         self.agent_semantic_trees
             .retain(|(_, tree_client), _| *tree_client != client);
         self.agent_state.forget_client(client);
@@ -7526,15 +7525,43 @@ impl WindowManager {
         let previous_config = std::mem::replace(&mut self.config, config);
         if let Err(error) = self.reload_input_bindings() {
             self.config = previous_config;
-            self.reload_input_bindings()?;
+            let rollback = self.reload_input_bindings();
             if let Some(font) = &new_font {
                 let _ = self.connection.close_font(font.id);
             }
             self.connection
                 .free_colors(colormap, 0, &new_pixels.as_array())?;
+            rollback?;
             return Err(error);
         }
 
+        let previous_pixels = std::mem::replace(&mut self.decoration_pixels, new_pixels);
+        let mut title_gc = ChangeGCAux::new().foreground(self.decoration_pixels.title_text);
+        if let Some(font) = &new_font {
+            title_gc = title_gc.font(font.id);
+        }
+        let previous_font = new_font.map(|font| std::mem::replace(&mut self.title_font, font));
+        let updated = self.apply_reloaded_config(&previous_config, agent_seat_changed, &title_gc);
+        let colors_released = self
+            .connection
+            .free_colors(colormap, 0, &previous_pixels.as_array());
+        let font_released = previous_font
+            .map(|font| self.connection.close_font(font.id))
+            .transpose();
+        updated?;
+        colors_released?;
+        font_released?;
+        info!("reloaded configuration in place");
+        Ok(())
+    }
+
+    fn apply_reloaded_config(
+        &mut self,
+        previous_config: &Config,
+        agent_seat_changed: bool,
+        title_gc: &ChangeGCAux,
+    ) -> Result<(), X11Error> {
+        self.connection.change_gc(self.title_gc, title_gc)?;
         if agent_seat_changed {
             // Turning the seat on or off, or moving its socket, takes effect
             // now: a setting that needed a restart would be a setting people
@@ -7564,13 +7591,6 @@ impl WindowManager {
             let _ = self.refresh_work_area()?;
         }
 
-        let previous_pixels = std::mem::replace(&mut self.decoration_pixels, new_pixels);
-        let mut title_gc = ChangeGCAux::new().foreground(self.decoration_pixels.title_text);
-        if let Some(font) = &new_font {
-            title_gc = title_gc.font(font.id);
-        }
-        self.connection.change_gc(self.title_gc, &title_gc)?;
-        let previous_font = new_font.map(|font| std::mem::replace(&mut self.title_font, font));
         for window in self.focus_indicator.windows {
             self.connection.change_window_attributes(
                 window,
@@ -7623,12 +7643,6 @@ impl WindowManager {
                 return Err(error);
             }
         }
-        self.connection
-            .free_colors(colormap, 0, &previous_pixels.as_array())?;
-        if let Some(font) = previous_font {
-            self.connection.close_font(font.id)?;
-        }
-        info!("reloaded configuration in place");
         Ok(())
     }
 
@@ -8430,10 +8444,14 @@ impl WindowManager {
                 MAX_CLIENT_ICON_PROPERTY_VALUES,
             )?
             .reply()?;
-        let values = reply
-            .value32()
-            .map_or_else(Vec::new, |values| values.collect());
-        Ok(parse_client_icon(&values, PREFERRED_CLIENT_ICON_SIZE))
+        if reply.format != 32 {
+            return Ok(None);
+        }
+        let words = reply
+            .value
+            .chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().expect("four-byte property word")));
+        Ok(parse_client_icon(words, PREFERRED_CLIENT_ICON_SIZE))
     }
 
     fn refresh_client_icon(&mut self, window: Window) -> Result<(), X11Error> {
@@ -8444,7 +8462,7 @@ impl WindowManager {
                     window = format_args!("{window:#x}"),
                     width = icon.width,
                     height = icon.height,
-                    pixels = icon.argb.len(),
+                    pixels = icon.width * icon.height,
                     "updated client icon metadata"
                 );
                 self.icons.insert(id, icon);
@@ -8752,14 +8770,17 @@ impl WindowManager {
         &mut self,
         id: ClientId,
         frame: Window,
-        width: u32,
-        height: u32,
+        outer: Geometry,
         extents: DecorationExtents,
-    ) -> Result<ResizeHandles, X11Error> {
+        policy: ClientPolicy,
+    ) -> Result<Option<[ResizeHandle; 12]>, X11Error> {
+        if extents.left == 0 || !policy.capabilities.resizable {
+            return Ok(None);
+        }
         let mut handles = Vec::with_capacity(ResizeHandlePart::ALL.len());
         for part in ResizeHandlePart::ALL {
             let context = part.context();
-            let geometry = resize_handle_geometry(part, width, height, extents);
+            let geometry = resize_handle_geometry(part, outer.width, outer.height, extents);
             let window = self.connection.generate_id()?;
             self.connection.create_window(
                 COPY_DEPTH_FROM_PARENT,
@@ -8788,7 +8809,7 @@ impl WindowManager {
         let handles: [ResizeHandle; 12] = handles
             .try_into()
             .expect("the fixed resize part list creates twelve handles");
-        Ok(ResizeHandles(handles))
+        Ok(Some(handles))
     }
 
     fn create_frame(
@@ -8893,8 +8914,7 @@ impl WindowManager {
         )?;
         self.connection
             .configure_window(client, &ConfigureWindowAux::new().border_width(0))?;
-        let resize_handles =
-            self.create_resize_handles(id, frame, frame_width, frame_height, extents)?;
+        let resize_handles = self.create_resize_handles(id, frame, outer, extents, policy)?;
         self.publish_frame_extents(client, extents)?;
         self.frame_parts.insert(frame, FramePart::Container(id));
         Ok(Frame {
@@ -8919,7 +8939,7 @@ impl WindowManager {
             self.connection.map_window(close_button)?;
         }
         if self.resize_handles_enabled(client_id(client)) {
-            for handle in frame.resize_handles.iter() {
+            for handle in frame.resize_handles.iter().flatten() {
                 self.connection.map_window(handle.window)?;
             }
         }
@@ -8952,7 +8972,7 @@ impl WindowManager {
         height: u32,
     ) -> Result<(), X11Error> {
         let enabled = self.resize_handles_enabled(id);
-        for handle in frame.resize_handles.iter() {
+        for handle in frame.resize_handles.iter().flatten() {
             let geometry = resize_handle_geometry(handle.part, width, height, frame.extents);
             self.connection.configure_window(
                 handle.window,
@@ -9841,6 +9861,7 @@ impl WindowManager {
         if !self.clients.unmanage(id) {
             return Ok(());
         }
+        self.forget_agent_client(id);
         let had_fullscreen_monitors = self.fullscreen_monitors.remove(&id).is_some();
         if self.pending_pings.remove(&id).is_some() {
             self.runtime_timer.cancel_ping(id)?;
@@ -9888,7 +9909,7 @@ impl WindowManager {
             if let Some(close_button) = frame.close_button {
                 self.forget_frame_button(close_button);
             }
-            for handle in frame.resize_handles.iter() {
+            for handle in frame.resize_handles.iter().flatten() {
                 self.frame_parts.remove(&handle.window);
             }
             if withdrawn {
@@ -15887,8 +15908,20 @@ impl WindowManager {
             }
             (button, _) => button,
         };
+        let resize_handles = if previous.resize_handles.is_none() {
+            self.create_resize_handles(
+                id,
+                previous.window,
+                extents.outer_geometry(geometry),
+                extents,
+                policy,
+            )?
+        } else {
+            previous.resize_handles
+        };
         if let Some(frame) = self.frames.get_mut(&id) {
             frame.extents = extents;
+            frame.resize_handles = resize_handles;
             frame.minimize_button = minimize_button;
             frame.maximize_button = maximize_button;
             frame.close_button = close_button;
@@ -17800,7 +17833,7 @@ struct Frame {
     minimize_button: Option<Window>,
     maximize_button: Option<Window>,
     close_button: Option<Window>,
-    resize_handles: ResizeHandles,
+    resize_handles: Option<[ResizeHandle; 12]>,
     extents: DecorationExtents,
     original_border_width: u16,
 }
@@ -17837,15 +17870,6 @@ enum FramePart {
 struct ResizeHandle {
     window: Window,
     part: ResizeHandlePart,
-}
-
-#[derive(Clone, Copy)]
-struct ResizeHandles([ResizeHandle; 12]);
-
-impl ResizeHandles {
-    fn iter(self) -> impl Iterator<Item = ResizeHandle> {
-        self.0.into_iter()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17983,7 +18007,6 @@ struct Relationships {
 struct ClientIcon {
     width: u32,
     height: u32,
-    argb: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18962,25 +18985,17 @@ const fn showing_desktop_request(value: u32) -> Option<bool> {
     }
 }
 
-fn parse_client_icon(values: &[u32], preferred_size: u32) -> Option<ClientIcon> {
-    let mut cursor = 0_usize;
-    let mut best_dimensions = None;
-    let mut best_pixels = None;
+fn parse_client_icon(
+    mut values: impl Iterator<Item = u32>,
+    preferred_size: u32,
+) -> Option<ClientIcon> {
+    let mut best = None;
     let mut best_score = None;
-    while cursor.checked_add(2).is_some_and(|end| end <= values.len()) {
-        let width = values[cursor];
-        let height = values[cursor + 1];
-        cursor += 2;
-        let pixel_count = u64::from(width)
-            .checked_mul(u64::from(height))
-            .and_then(|count| usize::try_from(count).ok());
-        let Some(pixel_count) = pixel_count else {
+    while let (Some(width), Some(height)) = (values.next(), values.next()) {
+        let Ok(count) = usize::try_from(u64::from(width) * u64::from(height)) else {
             break;
         };
-        let Some(end) = cursor.checked_add(pixel_count) else {
-            break;
-        };
-        if end > values.len() {
+        if count > 0 && values.nth(count - 1).is_none() {
             break;
         }
         if width > 0
@@ -18995,19 +19010,12 @@ fn parse_client_icon(values: &[u32], preferred_size: u32) -> Option<ClientIcon> 
                 u32::MAX - size,
             );
             if best_score.is_none_or(|current| score < current) {
-                best_dimensions = Some((width, height));
-                best_pixels = Some(cursor..end);
+                best = Some(ClientIcon { width, height });
                 best_score = Some(score);
             }
         }
-        cursor = end;
     }
-    let ((width, height), pixels) = best_dimensions.zip(best_pixels)?;
-    Some(ClientIcon {
-        width,
-        height,
-        argb: values[pixels].to_vec(),
-    })
+    best
 }
 
 fn client_layer_from_states(states: &[u32], above: u32, below: u32) -> ClientLayer {
@@ -20925,6 +20933,9 @@ fn semantic_rect(rect: nobox_agent_wire::Rect) -> Option<semantic::Rect> {
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -22283,25 +22294,23 @@ mod tests {
         values.extend([48, 48]);
         values.extend(std::iter::repeat_n(0xff77_8899, 48 * 48));
 
-        let icon = parse_client_icon(&values, 32).expect("valid closest icon");
+        let icon = parse_client_icon(values.into_iter(), 32).expect("valid closest icon");
         assert_eq!((icon.width, icon.height), (32, 24));
-        assert_eq!(icon.argb.len(), 32 * 24);
-        assert!(icon.argb.iter().all(|pixel| *pixel == 0xff44_5566));
     }
 
     #[test]
     fn client_icons_reject_zero_oversized_overflowing_and_truncated_entries() {
-        assert!(parse_client_icon(&[0, 32], 32).is_none());
-        assert!(parse_client_icon(&[257, 1], 32).is_none());
-        assert!(parse_client_icon(&[u32::MAX, u32::MAX], 32).is_none());
-        assert!(parse_client_icon(&[32, 32, 0xff00_0000], 32).is_none());
+        assert!(parse_client_icon([0, 32].into_iter(), 32).is_none());
+        assert!(parse_client_icon([257, 1].into_iter(), 32).is_none());
+        assert!(parse_client_icon([u32::MAX, u32::MAX].into_iter(), 32).is_none());
+        assert!(parse_client_icon([32, 32, 0xff00_0000].into_iter(), 32).is_none());
 
         let mut oversized_then_valid = vec![257, 1];
         oversized_then_valid.extend(std::iter::repeat_n(0, 257));
         oversized_then_valid.extend([1, 1, 0xffab_cdef]);
-        let icon = parse_client_icon(&oversized_then_valid, 32).expect("later bounded icon");
+        let icon =
+            parse_client_icon(oversized_then_valid.into_iter(), 32).expect("later bounded icon");
         assert_eq!((icon.width, icon.height), (1, 1));
-        assert_eq!(icon.argb, [0xffab_cdef]);
     }
 
     #[test]

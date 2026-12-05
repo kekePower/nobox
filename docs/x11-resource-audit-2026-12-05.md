@@ -1,5 +1,7 @@
 # X11 resource audit, 5 December 2026
 
+**Status in v0.3.6.** Both reproduced Agent Seat retention cases are fixed. The physical Kitty outline remains open. The original findings refer to v0.3.5. [Repair and repeat measurements](#repair-and-repeat-measurements)
+
 **The X11 manager can retain two records per closed window while the Agent Seat is enabled, even with no companion connected.** In a release run with 32,000 short-lived windows, private dirty memory grew by 2 MiB. A separate debugger run found all 3,200 departed window IDs in both maps. Disabling the seat while windows are open provides a second way to leave stale records. Across 64,000 window lifecycles with the seat disabled throughout, private dirty memory settled below 1 MiB and manager-owned X11 resources returned to baseline.
 
 **The delayed Kitty outline remains open.** The screenshot helper can still be flashing when focus changes immediately after capture. When focus moved three seconds later, the nested tests saw the four flash windows already destroyed and the captured frame's perimeter matching the ordinary unfocused frame. The distinction matters because the reported symptom also occurs after waiting.
@@ -103,3 +105,27 @@ The helper finds the active window's outer frame, reads the root pixels there, e
 | Decorated and fullscreen synthetic clients under Nobox and Openbox | Compared full-screen pixels after the focus switch against the inactive no-capture control. Zero differing pixels with silent capture, outlined capture, stdout and Alt+Print. The shared fixture also checked saved bytes and destruction of all feedback windows. |
 
 Software-rendered Xvfb cannot establish what the physical Kitty surface displays. For the reported seconds-late flash, the most discriminating physical-session comparison is to set the existing `commands.window_screenshot` to `/usr/bin/nobox-screenshot -w --no-flash`, reconfigure, and repeat the same delayed focus change on a fresh Kitty window. Compare against the same focus change without taking any screenshot. If disabling feedback removes the late flash, investigate repaint of the previously covered frame perimeter. If it persists with feedback disabled, compare a direct click with Alt+Tab and identify the window mapped at focus time before changing the screenshot path. The audit did not change desktop settings or establish a cause on physical hardware.
+
+## Repair and repeat measurements
+
+Nobox v0.3.6 includes `nobox-x11` 0.3.7 and `nobox-screenshot` 0.3.4. The manager now retires Agent Seat records as soon as a client leaves the managed set. If observers saw the window, the manager publishes its close before forgetting visibility and scope. A client that closes before its first shadow update also releases its launch token. Live windows retain their visibility restrictions when the seat stops.
+
+| Same workload on Xvfb | Audit baseline | After repair |
+|---|---:|---:|
+| Visibility / generation / shadow entries after 3,200 short-lived windows | 3,200 / 3,200 / 0 | 0 / 0 / 0 |
+| Same entries after disabling the seat, closing 32 clients and re-enabling it | 32 / 32 / 0 | 0 / 0 / 0 |
+| Seat enabled, private dirty KiB after batches 1 / 100 / 1,000 (32,000 distinct windows) | 940 / 1,164 / 2,988 | 944 / 984 / 988 |
+| 32 live 256×256 icons, manager private dirty KiB in two trials | 9,520 / 9,532 | 948 / 956 |
+| Manager-owned X windows with 32 fixed-size clients | 487 | 103 |
+
+The churn run ended with 12 FDs and seven threads. A separate seat-enabled debug Memcheck run completed a clean exit with zero bytes definitely, indirectly or possibly lost. Two hundred alternating theme reloads retained one font and one GC. These results cover the reproduced lifecycles.
+
+The icon reader skips pixel payloads in the property reply and stores only selected dimensions. Frames that begin without a resize border or resize capability defer creating their 12 input windows. A live policy change can create and map all 12. Across 15 positioned, fixed-size batches per release, median management time for 32 windows was 10.82 ms before and 10.77 ms after. The measurable benefit here is the reduction in X resources. The regular five-run release benchmark averaged 22.50 ms for 50 smart-placed clients and 17.50 ms for 50 positioned clients.
+
+The X11 manifest dropped three unused direct serialization dependencies. A locked comparison of resolved crate features found only the X11 version change. Composite capture now unredirects after pixmap setup failure. Reload attempts release provisional or superseded colors and fonts on failure.
+
+The screenshot helper releases RGB storage after encoding and ends the delivery phase before feedback. During a 3840×2160 PNG flash, default-allocator private dirty memory remained about 28 MiB in both builds. A diagnostic repeat with glibc's mmap threshold fixed at 128 KiB measured about 28 MiB before and 4.3 MiB after. The default allocator can retain freed pages. No allocator setting is required by the release.
+
+The nested regressions check client cleanup before shadow publication and across a seat shutdown, a failed Composite capture, XRes font counts after a failed key-grab rollback, and the transition from borderless to resizable. The Nobox/Openbox screenshot test now compares the entire inactive scene to its no-capture control after a three-second delay and focus change. The physical Kitty symptom still needs the same-display `--no-flash` comparison described above.
+
+Development and release builds passed. The check preset passed 490 Rust test executions. All 77 development CTest cases passed, as did the release checks for icon updates, mouse bindings, synchronized resize and screenshot feedback.

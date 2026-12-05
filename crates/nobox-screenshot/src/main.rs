@@ -158,6 +158,26 @@ fn run() -> Result<()> {
 }
 
 fn take_screenshot(cli: &Cli, format: ImageFormat) -> Result<()> {
+    let Some(region) = capture_and_deliver(cli, format)? else {
+        return Ok(());
+    };
+    let sound = if !cli.no_sound && !cli.stdout {
+        CaptureSound::start(cli.display.as_deref())
+    } else {
+        None
+    };
+    if cli.window && !cli.no_flash && !cli.stdout {
+        // Feedback is best-effort and happens only after capture and delivery.
+        // It must never turn an already saved screenshot into a failure.
+        if let Err(error) = flash_outline(cli.display.as_deref(), region) {
+            eprintln!("nobox-screenshot: could not show capture outline: {error:#}");
+        }
+    }
+    drop(sound);
+    Ok(())
+}
+
+fn capture_and_deliver(cli: &Cli, format: ImageFormat) -> Result<Option<Region>> {
     // Give the chooser time to withdraw and the manager to restore focus.
     let delay = Duration::from_secs(cli.delay).max(if cli.interactive {
         Duration::from_millis(250)
@@ -172,7 +192,7 @@ fn take_screenshot(cli: &Cli, format: ImageFormat) -> Result<()> {
     let root = screen.root;
     let region = if cli.area {
         let Some(region) = select_region(&connection, root)? else {
-            return Ok(());
+            return Ok(None);
         };
         region
     } else if cli.window {
@@ -197,6 +217,7 @@ fn take_screenshot(cli: &Cli, format: ImageFormat) -> Result<()> {
     let quality = cli.quality.unwrap_or(DEFAULT_JPEG_QUALITY);
     let mut encoded = Vec::new();
     encode(&mut encoded, &capture, format, quality)?;
+    drop(capture);
 
     if cli.stdout {
         io::stdout()
@@ -209,20 +230,7 @@ fn take_screenshot(cli: &Cli, format: ImageFormat) -> Result<()> {
         let path = write_output(cli.file.as_deref(), format, &encoded)?;
         println!("{}", path.display());
     }
-    let sound = if !cli.no_sound && !cli.stdout {
-        CaptureSound::start(cli.display.as_deref())
-    } else {
-        None
-    };
-    if cli.window && !cli.no_flash && !cli.stdout {
-        // Feedback is best-effort and happens only after capture and delivery.
-        // It must never turn an already saved screenshot into a failure.
-        if let Err(error) = flash_outline(cli.display.as_deref(), region) {
-            eprintln!("nobox-screenshot: could not show capture outline: {error:#}");
-        }
-    }
-    drop(sound);
-    Ok(())
+    Ok(Some(region))
 }
 
 // Use the desktop sound theme without linking an audio backend into capture.

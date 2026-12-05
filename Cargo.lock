@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-screenshot"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-x11"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "nobox-agent-seat",
@@ -1914,11 +1914,8 @@ dependencies = [
  "nobox-runtime",
  "png",
  "rustix 1.1.4",
- "serde",
- "serde_json",
  "signal-hook",
  "thiserror 2.0.19",
- "toml",
  "tracing",
  "x11rb",
  "xkeysym",
