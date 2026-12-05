@@ -440,6 +440,16 @@ if(TARGET nobox-wayland)
     )
     set_tests_properties(wayland-hardware-inventory PROPERTIES
         LABELS "unit;wayland;release" TIMEOUT 15)
+    if(PYTHON3_EXECUTABLE)
+        add_test(
+            NAME wayland-hardware-rollback
+            COMMAND "${BASH_EXECUTABLE}"
+                    "${CMAKE_SOURCE_DIR}/tests/wayland-hardware-rollback.sh"
+                    "${CMAKE_SOURCE_DIR}/tools/wayland-hardware-acceptance.sh"
+        )
+        set_tests_properties(wayland-hardware-rollback PROPERTIES
+            LABELS "unit;wayland;release" TIMEOUT 15)
+    endif()
     set(WAYLAND_TOOLKIT_FIXTURES "")
     if(TARGET agent-a11y-qt-client)
         list(APPEND WAYLAND_TOOLKIT_FIXTURES "$<TARGET_FILE:agent-a11y-qt-client>")

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+tool_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+
 usage() {
     echo "usage: $0 --inventory [DRM_SYSFS_ROOT]" >&2
+    echo "       $0 --source-fingerprint" >&2
+    echo "       $0 --check-rollback /record/directory" >&2
     echo "       $0 --prepare-config /path/to/nobox /new/config.toml" >&2
     echo "       NOBOX_WAYLAND_HARDWARE_ACCEPTANCE=disposable-vt $0 /path/to/nobox /path/to/nobox-wayland-probe /new/record/directory" >&2
     exit 2
@@ -46,13 +50,13 @@ hardware_inventory() {
         if [[ -z "$description" ]]; then
             vendor=$(sed -n '1p' "$card/device/vendor" 2>/dev/null || true)
             device=$(sed -n '1p' "$card/device/device" 2>/dev/null || true)
-            driver=
-            if [[ -L "$card/device/driver" ]]; then
-                driver=$(basename "$(readlink -f -- "$card/device/driver")")
-            fi
-            description="$slot vendor=${vendor:-unknown} device=${device:-unknown} driver=${driver:-unknown}"
+            description="$slot vendor=${vendor:-unknown} device=${device:-unknown}"
         fi
-        printf -- '- GPU: %s (%s)\n' "$card_name" "$description"
+        driver=unknown
+        if [[ -L "$card/device/driver" ]]; then
+            driver=$(basename "$(readlink -f -- "$card/device/driver")")
+        fi
+        printf -- '- GPU: %s (%s driver=%s)\n' "$card_name" "$description" "$driver"
         gpu_count=$((gpu_count + 1))
     done
 
@@ -68,6 +72,39 @@ hardware_inventory() {
     [[ "$gpu_count" -gt 0 ]] || return 1
     [[ "$connector_count" -gt 0 ]] || return 1
 }
+
+source_fingerprint() (
+    set -e
+    cd -- "$tool_dir/.."
+    local commit diff_digest
+    commit=$(git rev-parse HEAD)
+    diff_digest=$(
+        set -e
+        {
+            git diff --binary --no-ext-diff --no-textconv HEAD --
+            git ls-files --others --exclude-standard -z | while IFS= read -r -d '' path; do
+                git diff --binary --no-ext-diff --no-textconv --no-index -- /dev/null "$path" || [[ $? == 1 ]]
+            done
+        } | sha256sum
+    )
+    printf -- '- Source commit: %s\n- Local diff SHA-256: %s\n' "$commit" "${diff_digest%% *}"
+)
+
+if [[ ${1:-} == --source-fingerprint ]]; then
+    [[ $# -eq 1 ]] || usage
+    source_fingerprint
+    exit 0
+fi
+
+check_rollback() {
+    python3 "$tool_dir/wayland-verify-rollback.py" "$1"
+}
+
+if [[ ${1:-} == --check-rollback ]]; then
+    [[ $# -eq 2 ]] || usage
+    check_rollback "$2"
+    exit 0
+fi
 
 if [[ ${1:-} == --inventory ]]; then
     [[ $# -le 2 ]] || usage
@@ -92,6 +129,7 @@ record_dir=${3:-}
 [[ ${NOBOX_WAYLAND_HARDWARE_ACCEPTANCE:-} == disposable-vt ]] || fail "explicit disposable-VT acknowledgement is missing"
 [[ -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]] || fail "refusing to claim DRM from inside a graphical session"
 [[ -n ${XDG_SESSION_ID:-} ]] || fail "XDG_SESSION_ID is required for the safety check"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required for rollback verification"
 command -v loginctl >/dev/null 2>&1 || fail "loginctl is required"
 command -v pgrep >/dev/null 2>&1 || fail "pgrep is required"
 command -v timeout >/dev/null 2>&1 || fail "timeout is required"
@@ -113,11 +151,13 @@ property() {
 [[ $(property VTNr) =~ ^[1-9][0-9]*$ ]] || fail "the TTY has no graphical VT number"
 [[ -n ${XDG_RUNTIME_DIR:-} && -d ${XDG_RUNTIME_DIR:-} ]] || fail "XDG_RUNTIME_DIR is unavailable"
 
-mkdir -p "$record_dir"
+# Calculate before creating the record, which may itself be inside the checkout.
+source_identity=$(source_fingerprint)
+mkdir -p -- "$(dirname -- "$record_dir")"
+mkdir -- "$record_dir"
 config_file="$record_dir/config.toml"
 session_file="$record_dir/session.toml"
-stdout_log="$record_dir/compositor.stdout"
-stderr_log="$record_dir/compositor.stderr"
+compositor_log="$record_dir/compositor.log"
 record_file="$record_dir/record.md"
 prepare_config "$nobox_binary" "$config_file"
 
@@ -127,11 +167,13 @@ cat >"$record_file" <<EOF
 - Date: $(date --iso-8601=seconds)
 - Host: $(hostname)
 - Kernel: $(uname -srmo)
-- Nobox: $($nobox_binary --version)
+- Nobox: $("$nobox_binary" --backend wayland --version)
+$source_identity
 - Session: $XDG_SESSION_ID, seat $(property Seat), VT $(property VTNr)
 - Result: IN PROGRESS
 
 EOF
+sha256sum -- "$tool_dir/../Cargo.lock" "$nobox_binary" "$probe_binary" >"$record_dir/sha256sums.txt"
 printf '%s\n' "$session_properties" >"$record_dir/logind-session.txt"
 hardware_inventory >"$record_dir/drm-hardware.txt" || \
     fail "could not identify a DRM GPU and connected connector"
@@ -207,23 +249,28 @@ NOBOX_CONFIG_FILE="$config_file" NOBOX_STATE_FILE="$session_file" \
 
 env -u DISPLAY -u WAYLAND_DISPLAY \
     NOBOX_CONFIG_FILE="$config_file" NOBOX_STATE_FILE="$session_file" \
-    RUST_LOG=nobox_wayland=debug,nobox=info \
+    RUST_LOG=nobox_wayland=debug,nobox=info,smithay::backend::renderer::gles=info \
     "$nobox_binary" --backend wayland run --tty --no-autostart \
-    >"$stdout_log" 2>"$stderr_log" &
+    >"$compositor_log" 2>&1 &
 compositor_pid=$!
 
 socket_name=
 for _ in $(seq 1 200); do
-    socket_name=$(sed -n 's/^ready: //p' "$stdout_log" 2>/dev/null | head -n 1)
+    socket_name=$(sed -n 's/^ready: //p' "$compositor_log" 2>/dev/null | head -n 1)
     [[ -n "$socket_name" ]] && break
     kill -0 "$compositor_pid" 2>/dev/null || break
     sleep 0.05
 done
-[[ -n "$socket_name" ]] || fail "direct compositor did not become ready; inspect $stderr_log"
+[[ -n "$socket_name" ]] || fail "direct compositor did not become ready; inspect $compositor_log"
+
+backend_path=$(readlink -- "/proc/$compositor_pid/exe")
+backend_digest=$(sha256sum "/proc/$compositor_pid/exe")
+printf '%s  %s\n' "${backend_digest%% *}" "$backend_path" >>"$record_dir/sha256sums.txt"
+grep -F 'GL Renderer:' "$compositor_log" >"$record_dir/renderer.txt" || fail "missing compositor GL renderer identity"
 
 xwayland_pid=
 for _ in $(seq 1 200); do
-    if grep -Fq 'XWayland and its XWM are ready' "$stderr_log" 2>/dev/null; then
+    if grep -Fq 'XWayland and its XWM are ready' "$compositor_log" 2>/dev/null; then
         xwayland_pid=$(pgrep -P "$compositor_pid" -x Xwayland | head -n 1 || true)
         [[ -n "$xwayland_pid" ]] && break
     fi
@@ -313,17 +360,22 @@ confirm "mixed scale and transform rendered correctly" \
     "Inspect both outputs, pointer confinement, and client placement after reload."
 cp "$config_file" "$record_dir/mixed-scale-transform-good.toml"
 
-kms_failures_before=$(grep -c 'KMS mode candidate failed' "$stderr_log" 2>/dev/null || true)
 echo "Prepare a two-output mode combination in $config_file that the real KMS device rejects."
 confirm "real KMS-rejected mode candidate is ready" \
     "Save the candidate; the script will reload it and require the backend rejection log."
+cp "$config_file" "$record_dir/kms-candidate.toml"
+log_bytes=$(stat -c %s -- "$compositor_log")
 kill -HUP "$compositor_pid"
-sleep 2
-kms_failures_after=$(grep -c 'KMS mode candidate failed' "$stderr_log" 2>/dev/null || true)
-[[ "$kms_failures_after" -gt "$kms_failures_before" ]] || fail "reload did not reach a real KMS mode failure"
+for _ in $(seq 1 100); do
+    tail -c "+$((log_bytes + 1))" "$compositor_log" >"$record_dir/kms-reload.log"
+    if grep -Fq 'KMS mode candidate failed:' "$record_dir/kms-reload.log"; then break; fi
+    sleep 0.1
+done
 snapshot_outputs after-kms-rollback >/dev/null
+check_rollback "$record_dir"
 run_probe --shell >"$record_dir/shm-after-kms-rollback.txt"
-printf -- '- PASS: real KMS mode failure retained the live topology\n' >>"$record_file"
+confirm "real KMS rejection preserved painting and pointer input on every output" \
+    "On each output, click in a client and trigger a visible change. Confirm each target responds and repaints."
 cp "$record_dir/mixed-scale-transform-good.toml" "$config_file"
 kill -HUP "$compositor_pid"
 sleep 2

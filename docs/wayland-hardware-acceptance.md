@@ -71,6 +71,17 @@ suspends the machine, switches VTs, changes output configuration, or unplugs
 hardware on its own. It pauses with exact instructions and records a step only
 after the human types `PASS`.
 
+Run the recorder from its Git checkout with Python 3 available. The retained
+record includes the checkout commit and a digest of its working-tree changes,
+including non-ignored untracked files. Run
+`tools/wayland-hardware-acceptance.sh --source-fingerprint` at build time to
+retain the same source identity alongside the automated test results.
+`sha256sums.txt` identifies the lockfile, selector, probe and running backend
+executable. `drm-hardware.txt` records the
+GPU, kernel driver and connected outputs. `renderer.txt` gives the GL renderer
+reported during compositor startup. These identities let a later tester check
+which binaries actually ran, including when using an installed selector.
+
 The automated portions retain exact GPU and initial connector identities,
 inventory globals and each `wl_output`, run an SHM client, run
 `glmark2-es2-wayland --validate`, deliberately submit a
@@ -84,10 +95,18 @@ diagnostics.
 
 The human checkpoints cover cursor visibility, VT switch, suspend/resume,
 mixed scale and transform, a genuinely KMS-rejected two-output mode candidate,
-and unplug during an Alacritty move/resize. A planner rejection is not accepted
-as the KMS rollback proof: the compositor log must contain `KMS mode candidate
-failed`. Any failed or skipped checkpoint leaves the record `IN PROGRESS` and
-W4 remains incomplete.
+and unplug during an Alacritty move/resize. The rollback checkpoint saves the
+candidate configuration and the combined compositor log excerpt for that reload.
+It requires one real KMS rejection with successful restoration and compares
+the last-good and post-rejection probe snapshots by connector name, current
+mode and refresh, position, transform and advertised integer scale. On each
+display, click a client and trigger a visible change before restoring the good
+configuration. A failed or skipped checkpoint leaves the record `IN PROGRESS`.
+
+To replay the automated comparison from retained raw evidence, run
+`tools/wayland-hardware-acceptance.sh --check-rollback /path/to/record`.
+This read-only command also drives the offline `wayland-hardware-rollback`
+CTest fixture. Physical paint and input remain operator checkpoints.
 
 ## Incremental LightDM dogfood
 

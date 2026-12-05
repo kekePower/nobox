@@ -22,13 +22,11 @@ Keep focus, geometry, stacking and workspace decisions in `nobox-core`. Keep Smi
 
 ## 1. Make a failed rollback visible
 
-**First patch.** The recorder currently accepts an increase in the count of `KMS mode candidate failed` messages, saves the new output list and runs one SHM client. The runtime emits that same message prefix when restoring an earlier mode itself fails. A surviving output can satisfy the SHM check. This leaves a path to a false PASS. [Recorder](../tools/wayland-hardware-acceptance.sh) · [Mode transaction](../crates/nobox-wayland/src/direct_runtime.rs)
+The recorder now scopes KMS diagnostics to the candidate reload. It requires the runtime to report successful restoration, compares the full advertised topology by connector name, runs the SHM probe, and asks the operator to click and repaint a client on every output before restoring the configuration. The previous check could pass with one surviving output even after a rollback error. [Recorder](../tools/wayland-hardware-acceptance.sh) · [Retained evidence and replay procedure](wayland-hardware-acceptance.md)
 
-- Compare the last-good and post-rejection probe records by connector name, current mode/refresh, position, transform and advertised scale. Ignore registry IDs and listing order. Check that rollback itself succeeded and that both physical outputs still paint and accept pointer input before restoring the good config.
-- Add an offline recorder fixture for reordered equivalent outputs, one missing connector, a changed mode and a rollback failure with an otherwise identical snapshot. Keep raw before/after records for diagnosis.
-- Fingerprint each run with commit, local diff identity, lockfile hash, installed binary identity, GPU/driver, kernel, connectors and renderer. Run the existing release audit, doctor/refusal and nested suites on that candidate. Record skips individually.
+The offline fixture accepts changed registry IDs and output ordering. It rejects missing or renamed connectors, changed mode/refresh, position, transform or scale, ambiguous identities, incomplete snapshots, planner-only refusals and explicit restoration errors with identical output snapshots. The recorder retains both raw snapshots, the candidate configuration, the reload log and the source, binary and hardware fingerprints. [Verification logic](../tools/wayland-verify-rollback.py) · [Regression fixture](../tests/wayland-hardware-rollback.sh)
 
-**Exit.** Equivalent snapshots pass. Each negative fixture leaves the record incomplete. A physical pass still requires the recorder to observe a genuine KMS rejection. This patch is independently shippable before a VT is available.
+**Completed 6 December 2026.** The dev build and check preset passed on the working-tree candidate based on `e0427a46`. All 11 Wayland-labelled CTest cases passed under Xvfb, including release audit, direct doctor/refusal and the nested suites. The full run passed 78 of 79 with zero skips. The X11 panel missed its readiness deadline during concurrent compilation and passed three consecutive isolated reruns on the same binaries. Nested GLES reported llvmpipe. The guarded physical record remains open.
 
 ## 2. Establish a reliable way back from the compositor
 
