@@ -58,6 +58,8 @@ has no relative pass/fail threshold: CI noise must not turn performance evidence
 into a flaky correctness gate. Regressions should be investigated by comparing
 the same host and build conditions.
 
+The December 2026 audit measures client churn, Agent Seat retention, icon storage and X11 resource counts. [X11 resource audit](x11-resource-audit-2026-12-05.md)
+
 ## Current local observation
 
 On 2026-08-05, using Xnest on Linux 6.18.35, the stripped nobox 0.1.0 release
