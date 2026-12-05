@@ -345,7 +345,6 @@ fn flash_outline(display: Option<&str>, region: Region) -> Result<()> {
                 screen.root_visual,
                 &CreateWindowAux::new()
                     .override_redirect(1)
-                    .save_under(1)
                     .background_pixel(screen.white_pixel),
             )?
             .check()?;

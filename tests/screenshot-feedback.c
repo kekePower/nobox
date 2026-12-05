@@ -155,6 +155,10 @@ int main(int argc, char **argv) {
                     if (!feedback) continue;
                     XWindowAttributes attrs;
                     XGetWindowAttributes(d, event.xmap.window, &attrs);
+                    if (attrs.save_under) {
+                        fputs("feedback requested save-under for the captured frame\n", stderr);
+                        return 1;
+                    }
                     if (attrs.width > 2 && attrs.height > 2) {
                         fputs("feedback covered more than a border strip\n", stderr);
                         return 1;

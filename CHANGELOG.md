@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-05
+
+### Fixed
+
+- The X11 screenshot helper no longer asks the server to save the pixels
+  under its outline. On the affected Kitty desktop, the outline appeared
+  at capture time and stayed gone when the user clicked away three seconds
+  later. The screenshot crate advances to 0.3.5.
+
 ## [0.3.6] - 2026-12-05
 
 ### Fixed
@@ -328,7 +337,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Initial public release with the feature-complete X11 baseline.
 
-[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/kekePower/nobox/releases/tag/v0.3.7
 [0.3.6]: https://github.com/kekePower/nobox/releases/tag/v0.3.6
 [0.3.5]: https://github.com/kekePower/nobox/releases/tag/v0.3.5
 [0.3.1]: https://github.com/kekePower/nobox/releases/tag/v0.3.1

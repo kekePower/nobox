@@ -1,10 +1,10 @@
 # X11 resource audit, 5 December 2026
 
-**Status in v0.3.6.** Both reproduced Agent Seat retention cases are fixed. The physical Kitty outline remains open. The original findings refer to v0.3.5. [Repair and repeat measurements](#repair-and-repeat-measurements)
+**Status in v0.3.7.** Both reproduced Agent Seat retention cases were fixed in v0.3.6. With the revised screenshot helper, the user saw the outline at capture time and no second flash when clicking away from Kitty. [Repair and repeat measurements](#repair-and-repeat-measurements) · [Physical Kitty comparison](#physical-kitty-comparison)
 
 **The X11 manager can retain two records per closed window while the Agent Seat is enabled, even with no companion connected.** In a release run with 32,000 short-lived windows, private dirty memory grew by 2 MiB. A separate debugger run found all 3,200 departed window IDs in both maps. Disabling the seat while windows are open provides a second way to leave stale records. Across 64,000 window lifecycles with the seat disabled throughout, private dirty memory settled below 1 MiB and manager-owned X11 resources returned to baseline.
 
-**The delayed Kitty outline remains open.** The screenshot helper can still be flashing when focus changes immediately after capture. When focus moved three seconds later, the nested tests saw the four flash windows already destroyed and the captured frame's perimeter matching the ordinary unfocused frame. The distinction matters because the reported symptom also occurs after waiting.
+**The original nested tests reproduced only the immediate flash.** The screenshot helper can still be flashing when focus changes immediately after capture. When focus moved three seconds later, the nested tests saw the four flash windows already destroyed and the captured frame's perimeter matching the ordinary unfocused frame.
 
 The audit used commit `320ecbd9` (tag `v0.3.5`), `nobox-x11` 0.3.6, `nobox-screenshot` 0.3.3, Xvfb at 24-bit depth, and Linux 6.18.60. All workloads ran on separate test displays. The CMake development build and check preset passed, as did all 76 CTest cases. This is a findings-only milestone.
 
@@ -104,7 +104,7 @@ The helper finds the active window's outer frame, reads the root pixels there, e
 | Same delayed click with Picom’s XRender backend | The probe detected the initial outline on all 10,512 perimeter pixels of the 1604×1028 frame. In three repeats, every perimeter sample after the delayed click matched the inactive control. |
 | Decorated and fullscreen synthetic clients under Nobox and Openbox | Compared full-screen pixels after the focus switch against the inactive no-capture control. Zero differing pixels with silent capture, outlined capture, stdout and Alt+Print. The shared fixture also checked saved bytes and destruction of all feedback windows. |
 
-Software-rendered Xvfb cannot establish what the physical Kitty surface displays. For the reported seconds-late flash, the most discriminating physical-session comparison is to set the existing `commands.window_screenshot` to `/usr/bin/nobox-screenshot -w --no-flash`, reconfigure, and repeat the same delayed focus change on a fresh Kitty window. Compare against the same focus change without taking any screenshot. If disabling feedback removes the late flash, investigate repaint of the previously covered frame perimeter. If it persists with feedback disabled, compare a direct click with Alt+Tab and identify the window mapped at focus time before changing the screenshot path. The audit did not change desktop settings or establish a cause on physical hardware.
+The nested tests could not establish what Kitty displayed on the physical monitor. This prompted the same-display comparison of ordinary Alt+Print and `--no-flash` below.
 
 ## Repair and repeat measurements
 
@@ -126,6 +126,18 @@ The X11 manifest dropped three unused direct serialization dependencies. A locke
 
 The screenshot helper releases RGB storage after encoding and ends the delivery phase before feedback. During a 3840×2160 PNG flash, default-allocator private dirty memory remained about 28 MiB in both builds. A diagnostic repeat with glibc's mmap threshold fixed at 128 KiB measured about 28 MiB before and 4.3 MiB after. The default allocator can retain freed pages. No allocator setting is required by the release.
 
-The nested regressions check client cleanup before shadow publication and across a seat shutdown, a failed Composite capture, XRes font counts after a failed key-grab rollback, and the transition from borderless to resizable. The Nobox/Openbox screenshot test now compares the entire inactive scene to its no-capture control after a three-second delay and focus change. The physical Kitty symptom still needs the same-display `--no-flash` comparison described above.
+The nested regressions check client cleanup before shadow publication and across a seat shutdown, a failed Composite capture, XRes font counts after a failed key-grab rollback, and the transition from borderless to resizable. The Nobox/Openbox screenshot test now compares the entire inactive scene to its no-capture control after a three-second delay and focus change.
 
 Development and release builds passed. The check preset passed 490 Rust test executions. All 77 development CTest cases passed, as did the release checks for icon updates, mouse bindings, synchronized resize and screenshot feedback.
+
+## Physical Kitty comparison
+
+The running desktop used Nobox 0.3.4 and the installed screenshot helper 0.3.3. On a fresh Kitty window, the user pressed Alt+Print, waited at least three seconds, then clicked another window. With the ordinary binding they saw the outline at the click. With the same binding and `--no-flash` they saw no late outline. Both trials used the same display and window.
+
+Agent Seat trials sampled a 16×2 or 2×16 pixel patch on each of the four frame edges. With ordinary feedback, the samples showed the black-and-white outline roughly 0.2 seconds after Alt+Print. It was gone by 0.62 seconds. With feedback disabled, both repeats omitted that pattern. Agent-injected input also produced its own orange frame for about 1.5 seconds. After a click at 3.3 seconds, samples for the following second matched the gray inactive frame from the no-capture control. This held with ordinary feedback and a focus target on either monitor. The sampled pixels distinguish the normal flash from the agent highlight. They did not capture the late flash the user saw.
+
+The candidate release build removed the `save_under` hint from the four feedback strips. The user captured a 1271×791 Kitty window with this build, waited three seconds, then clicked away. They confirmed that the outline appeared before the click and stayed gone afterward. A second capture used the unmodified 0.3.4 helper on a different, 1271×1576 Kitty window. Its timing was not established separately. The candidate result is one confirmed physical trial. It does not identify which layer of the display stack produced the original delayed repaint.
+
+The screenshot crate advances to 0.3.5. The shared nested regression now checks the save-under attribute on every feedback window alongside its dimensions, input shape, lifetime and the delayed inactive scene. After the comparison, the original desktop configuration was restored byte for byte and reloaded.
+
+The previous helper failed the new attribute check. Both release-build feedback tests passed under Nobox and Openbox. The development suite passed all 77 CTest cases and the check preset passed 490 Rust test executions.
