@@ -1,5 +1,7 @@
 # Wayland implementation roadmap
 
+For the next development cycle, start with the [direct-session hardening plan](wayland-hardening-plan.md). W0–W9 below retain the original implementation scope and acceptance history.
+
 This document is the implementation plan for a native Nobox Wayland
 compositor. It is not a promise to make Wayland look internally like X11, and
 it is not permission to weaken the existing X11 baseline while the compositor
