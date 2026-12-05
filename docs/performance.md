@@ -114,6 +114,8 @@ the target again after compiler, dependency, Openbox package, or policy changes.
 
 ## X11 profiling priorities, 5 December 2026
 
+The follow-up measured click latency, removed the panel polling delay, optimized crowded placement, and started a 48-hour memory run. [Results and reproduction](x11-interactive-profile-2026-12-05.md)
+
 The v0.3.7 release backend and Openbox 3.6.1 ran on fresh 1280×800 Xvfb displays on Linux 6.18.60. Each cell below is the mean of five runs of `tools/performance-report.sh`, from the start of the client workload until its final client is focused and its client list is complete. The test maps equal 240×140 windows from one connection.
 
 | Windows mapped | Nobox smart | Nobox positioned | Openbox smart | Openbox positioned |

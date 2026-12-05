@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nobox-agent-wire",
 ]
@@ -1816,7 +1816,7 @@ version = "0.3.0"
 
 [[package]]
 name = "nobox-panel"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",

@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use nobox_config::{Config, PanelItem, PanelPosition, PanelTaskScope};
 use nobox_desktop::{ApplicationCatalog, DesktopApplication};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT,
     connection::Connection,
@@ -223,7 +224,27 @@ impl Panel {
         let mut repaint = true;
         let mut last_redraw = Instant::now();
         loop {
-            while let Some(event) = self.connection.poll_for_event()? {
+            let mut next = self.connection.poll_for_event()?;
+            if next.is_none() && !redraw {
+                let remaining = Duration::from_secs(1).saturating_sub(last_redraw.elapsed());
+                if !remaining.is_zero() {
+                    let timeout = Timespec::try_from(remaining)?;
+                    let mut fds = [PollFd::new(self.connection.stream(), PollFlags::IN)];
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(_)
+                            if fds[0]
+                                .revents()
+                                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) =>
+                        {
+                            anyhow::bail!("panel X11 connection closed");
+                        }
+                        Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                redraw = true;
+            }
+            while let Some(event) = next {
                 match event {
                     Event::DestroyNotify(event) if event.window == self.window => return Ok(()),
                     Event::ConfigureNotify(event) if event.window == self.window => {
@@ -242,16 +263,13 @@ impl Panel {
                     Event::PropertyNotify(event) if event.window == self.root => redraw = true,
                     _ => {}
                 }
+                next = self.connection.poll_for_event()?;
             }
-            if redraw {
+            if redraw || last_redraw.elapsed() >= Duration::from_secs(1) {
                 self.draw(repaint)?;
                 redraw = false;
                 repaint = false;
                 last_redraw = Instant::now();
-            }
-            thread::sleep(Duration::from_millis(200));
-            if last_redraw.elapsed() >= Duration::from_secs(1) {
-                redraw = true;
             }
         }
     }

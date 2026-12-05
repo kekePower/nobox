@@ -2096,42 +2096,37 @@ pub fn smart_placement(
     x_edges.dedup();
     y_edges.sort_unstable();
     y_edges.dedup();
-    let width = i64::from(size.width);
-    let height = i64::from(size.height);
+    let xs = placement_axis_candidates(&x_edges, bounds.x, bounds.width, size.width);
+    let ys: Vec<_> =
+        placement_axis_candidates(&y_edges, bounds.y, bounds.height, size.height).collect();
     let mut best = Geometry::new(bounds.x, bounds.y, size.width, size.height);
     let mut best_score = u128::MAX;
-    let mut overlap_columns = BTreeMap::<i32, Vec<(Geometry, u64)>>::new();
 
-    'grid: for x_edge in &x_edges {
-        for y_edge in &y_edges {
-            for (x, y) in [
-                (*x_edge, *y_edge),
-                (*x_edge, y_edge.saturating_sub(height)),
-                (x_edge.saturating_sub(width), *y_edge),
-                (x_edge.saturating_sub(width), y_edge.saturating_sub(height)),
-            ] {
-                let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
-                    continue;
-                };
-                let candidate = Geometry::new(x, y, size.width, size.height);
-                if !geometry_contains(bounds, candidate) {
-                    continue;
-                }
-                let column = overlap_columns.entry(candidate.x).or_insert_with(|| {
-                    horizontal_placement_overlaps(candidate.x, candidate.width, &obstacles)
-                });
-                let score = placement_overlap_score_in_column(
-                    candidate.y,
-                    candidate.height,
-                    column,
-                    best_score,
-                );
-                if score < best_score {
-                    best = candidate;
-                    best_score = score;
-                }
-                if best_score == 0 {
-                    break 'grid;
+    'grid: for pair in xs {
+        let columns = pair.map(|x| {
+            x.map(|x| {
+                (
+                    x,
+                    horizontal_placement_overlaps(x, size.width.max(1), &obstacles),
+                )
+            })
+        });
+        for rows in &ys {
+            for (x, column) in columns.iter().flatten() {
+                for &y in rows.iter().flatten() {
+                    let score = placement_overlap_score_in_column(
+                        y,
+                        size.height.max(1),
+                        column,
+                        best_score,
+                    );
+                    if score < best_score {
+                        best = Geometry::new(*x, y, size.width, size.height);
+                        best_score = score;
+                    }
+                    if score == 0 {
+                        break 'grid;
+                    }
                 }
             }
         }
@@ -2142,6 +2137,31 @@ pub fn smart_placement(
     } else {
         best
     }
+}
+
+// Keep both anchors of an edge together: equal scores retain the first
+// corner in the original x-edge, y-edge, x-anchor, y-anchor traversal.
+fn placement_axis_candidates(
+    edges: &[i64],
+    start: i32,
+    span: u32,
+    extent: u32,
+) -> impl Iterator<Item = [Option<i32>; 2]> + '_ {
+    let limits = i64::from(start)..=i64::from(start) + i64::from(span) - i64::from(extent.max(1));
+    let bounded = move |value| {
+        i32::try_from(value)
+            .ok()
+            .filter(|_| limits.contains(&value))
+    };
+    edges.iter().enumerate().filter_map(move |(index, &edge)| {
+        let direct = bounded(edge);
+        let shifted = bounded(edge - i64::from(extent)).filter(|&x| {
+            // Shifted anchors are unique among themselves. A direct anchor
+            // at this position was already visited at an earlier (or this) edge.
+            edges[..=index].binary_search(&i64::from(x)).is_err()
+        });
+        (direct.is_some() || shifted.is_some()).then_some([direct, shifted])
+    })
 }
 
 /// Centers an outer window rectangle over an anchor and clamps it to bounds.
@@ -4880,6 +4900,53 @@ mod tests {
             smart_placement(Size::new(500, 400), bounds, &[], true),
             Geometry::new(10, 20, 500, 400)
         );
+    }
+
+    #[test]
+    fn placement_candidates_keep_the_first_visit_to_each_corner() {
+        let edges = [-7, -4, 0, 3, 5, 6, 9, 12, 16];
+        let bounds = Geometry::new(-4, 0, 16, 12);
+        for size in [
+            Size::new(3, 3),
+            Size::new(5, 4),
+            Size {
+                width: 0,
+                height: 0,
+            },
+        ] {
+            let mut reference = Vec::new();
+            for x in edges {
+                for y in edges {
+                    for left in [x, x - i64::from(size.width)] {
+                        for top in [y, y - i64::from(size.height)] {
+                            let rect = Geometry::new(
+                                i32::try_from(left).unwrap(),
+                                i32::try_from(top).unwrap(),
+                                size.width,
+                                size.height,
+                            );
+                            if geometry_contains(bounds, rect)
+                                && !reference.contains(&(rect.x, rect.y))
+                            {
+                                reference.push((rect.x, rect.y));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut actual = Vec::new();
+            for columns in placement_axis_candidates(&edges, bounds.x, bounds.width, size.width) {
+                for rows in placement_axis_candidates(&edges, bounds.y, bounds.height, size.height)
+                {
+                    for x in columns.into_iter().flatten() {
+                        for y in rows.into_iter().flatten() {
+                            actual.push((x, y));
+                        }
+                    }
+                }
+            }
+            assert_eq!(actual, reference);
+        }
     }
 
     #[test]

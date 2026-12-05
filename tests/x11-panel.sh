@@ -46,6 +46,7 @@ write_config() {
     cat >"$test_dir/config.toml" <<EOF
 [panel]
 enabled = true
+clock_format = "%H:%M:%S"
 position = "$position"
 height = $height
 launchers = ["panel-launcher.desktop"]
@@ -161,7 +162,7 @@ for _ in $(seq 1 50); do
     if grep -q '_NOBOX_PANEL_WORKSPACE_COUNT(CARDINAL) = 3' <<<"$panel_state" &&
         grep -q '_NOBOX_PANEL_TASK_COUNT(CARDINAL) = 0' <<<"$panel_state" &&
         grep -q '_NOBOX_PANEL_LAUNCHER_COUNT(CARDINAL) = 1' <<<"$panel_state" &&
-        grep -Eq '_NOBOX_PANEL_CLOCK\(UTF8_STRING\) = "[0-9]{2}:[0-9]{2}"' \
+        grep -Eq '_NOBOX_PANEL_CLOCK\(UTF8_STRING\) = "[0-9]{2}:[0-9]{2}:[0-9]{2}"' \
             <<<"$panel_state"; then
         break
     fi
@@ -173,6 +174,19 @@ if ! grep -q '_NOBOX_PANEL_WORKSPACE_COUNT(CARDINAL) = 3' <<<"$panel_state"; the
 fi
 if ! grep -q '_NOBOX_PANEL_LAUNCHER_COUNT(CARDINAL) = 1' <<<"$panel_state"; then
     echo "panel did not resolve its configured launcher: $panel_state" >&2
+    exit 1
+fi
+
+# Reading the diagnostic property does not wake the panel. Its timer must
+# advance a seconds clock even when no input or property change arrives.
+clock_before=$(DISPLAY="$display" xprop -id "$panel_window" _NOBOX_PANEL_CLOCK)
+for _ in $(seq 1 50); do
+    clock_after=$(DISPLAY="$display" xprop -id "$panel_window" _NOBOX_PANEL_CLOCK)
+    if [[ "$clock_after" != "$clock_before" && "$clock_after" =~ [0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then break; fi
+    sleep 0.1
+done
+if [[ "$clock_after" == "$clock_before" || ! "$clock_after" =~ [0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then
+    echo "panel clock did not advance while idle: $clock_after" >&2
     exit 1
 fi
 

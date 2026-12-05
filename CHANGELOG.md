@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-05
+
+### Changed
+
+- The X11 panel wakes immediately for input and keeps its one-second clock
+  and task refresh. The panel crate advances to 0.3.2.
+- Smart placement evaluates each distinct candidate once in its original
+  order. The 200-window X11 benchmark averaged 96 ms, down from 137 ms.
+  The core crate advances to 0.3.1.
+- Add opt-in X11 profiles for click latency, idle work, X requests and
+  multi-day mixed-session resource use.
+
 ## [0.3.7] - 2026-12-05
 
 ### Fixed
@@ -337,7 +349,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Initial public release with the feature-complete X11 baseline.
 
-[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/kekePower/nobox/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/kekePower/nobox/releases/tag/v0.3.8
 [0.3.7]: https://github.com/kekePower/nobox/releases/tag/v0.3.7
 [0.3.6]: https://github.com/kekePower/nobox/releases/tag/v0.3.6
 [0.3.5]: https://github.com/kekePower/nobox/releases/tag/v0.3.5
