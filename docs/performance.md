@@ -112,6 +112,20 @@ endpoint requires that final focus to be complete.
 These numbers are a dated observation, not a permanent benchmark result. Run
 the target again after compiler, dependency, Openbox package, or policy changes.
 
+## X11 profiling priorities, 5 December 2026
+
+The v0.3.7 release backend and Openbox 3.6.1 ran on fresh 1280×800 Xvfb displays on Linux 6.18.60. Each cell below is the mean of five runs of `tools/performance-report.sh`, from the start of the client workload until its final client is focused and its client list is complete. The test maps equal 240×140 windows from one connection.
+
+| Windows mapped | Nobox smart | Nobox positioned | Openbox smart | Openbox positioned |
+|---:|---:|---:|---:|---:|
+| 50 | 22.3 ms | 17.9 ms | 56.1 ms | 49.1 ms |
+| 200 | 130.0 ms | 70.8 ms | 396.5 ms | 226.2 ms |
+
+1. **Measure input latency during a burst of new windows.** Click between two existing clients and measure input to `FocusIn`, both idle and while other windows open or update their titles. Record the median, 95th and 99th percentiles over at least 1,000 actions per condition. Verify that focus stays with the user's choice. Use the same probe under Openbox. A separate physical-display check can measure when the active border becomes visible. The table above measures batch completion and cannot answer either timing question.
+2. **Profile smart placement on a crowded desktop.** The gap between the two Nobox runs grew from 4.4 ms at 50 windows to 59.2 ms at 200. Replay identical obstacle geometries directly through `smart_placement`, including mixed sizes and partially overlapping windows. Count distinct candidate positions, repeated evaluations and obstacle comparisons. If repeated evaluations account for appreciable time, skip duplicates while preserving first-candidate tie breaking, and check every resulting rectangle against the existing implementation. The end-to-end gap includes X11 work and does not by itself attribute those milliseconds to placement. [Placement policy](../crates/nobox-core/src/lib.rs)
+3. **Measure idle work with the everyday desktop enabled.** Compare the WM alone, then with the panel, then with an idle connected Agent Seat. Record CPU time and wakeups per minute for the WM, panel and X server separately over equal intervals. Repeat with a clock tick and a changing terminal title to distinguish necessary updates from redundant redraws or property reads.
+4. **Extend the leak check to a multi-day mixed workload.** The 32,000-window churn test ran with the panel disabled. Include panel replacement on reload, clipboard ownership changes, screenshots, Agent Seat reconnects and output changes. At comparable live-window counts, record private dirty memory, PSS, swap, descriptor counts and XRes resource counts separately for the manager and panel. Compare drained checkpoints after warm-up and retain process start times so a restart is visible. [Resource audit](x11-resource-audit-2026-12-05.md)
+
 ## Native Wayland profile
 
 The Wayland profile measures its own backend rather than comparing unlike X11
