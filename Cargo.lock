@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-semantic-helper"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-io",
  "atspi",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nobox-agent-wire",
  "serde",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-agent-seat"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nobox-agent-wire",
  "rustix 1.1.4",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-agent-semantic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nobox-agent-wire",
  "serde",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-agent-wire"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-common"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-config"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "nobox-agent-wire",
@@ -1805,18 +1805,18 @@ dependencies = [
 
 [[package]]
 name = "nobox-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "nobox-agent-wire",
 ]
 
 [[package]]
 name = "nobox-desktop"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "nobox-panel"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "rustix 1.1.4",
  "serde",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-screenshot"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-settings"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "gtk4",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-wayland"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-x11"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "nobox-agent-seat",

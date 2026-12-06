@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 0.4.0 in development
+
+- Align all workspace crates on version 0.4.0.
+
 ## [0.3.9] - 2026-12-05
 
 ### Changed
