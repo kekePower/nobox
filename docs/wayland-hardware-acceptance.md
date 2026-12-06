@@ -34,6 +34,12 @@ cmake --build --preset check
 env NOBOX_XSERVER=xvfb /usr/bin/ctest --preset dev --output-on-failure
 ```
 
+Have Alacritty, XTerm, glmark2-es2-wayland and a native swaylock with
+`--ready-fd` available. Set `NOBOX_W4_SWAYLOCK` to an absolute executable
+path to use a privately staged locker. The lock test uses a solid color,
+records the readiness event, and deliberately ends the locker process on the
+disposable seat. It requires no password entry.
+
 Then switch to a fresh local TTY, log in as the ordinary desktop user, and
 attach a second output. The compositor will replace that VT's text display, so
 start the recorder in a fresh tmux server that can be attached from another
@@ -57,7 +63,11 @@ When Nobox appears on that VT, switch to a second text VT, log in as the same
 user, and attach to the recorder with
 `tmux -L "$tmux_socket" attach -t nobox-w4` (substitute the printed socket name
 if this is a separate shell). Use the compositor VT for visual and input checks
-and the second VT for the recorder prompts. Use a fresh tmux socket as shown;
+and the second VT for the recorder prompts. After entering `PASS` on the
+observer VT, switch back to the compositor VT so the recorder can collect fresh
+frames. An SSH shell attached to the same tmux server also works for the
+prompts. Keep the compositor VT active when suspending the machine, and watch
+both screens during wake. Use a fresh tmux socket as shown;
 reusing a server launched from the active desktop would defeat the
 logind-session safety boundary.
 
@@ -107,6 +117,37 @@ To replay the automated comparison from retained raw evidence, run
 `tools/wayland-hardware-acceptance.sh --check-rollback /path/to/record`.
 This read-only command also drives the offline `wayland-hardware-rollback`
 CTest fixture. Physical paint and input remain operator checkpoints.
+
+### Locked resume, locker death and device reacquisition
+
+Place Alacritty on one connector and XTerm on the other. Each displays a
+counter when you click it and press lowercase `p`. The clients write only the
+count to the record. Check both respond before the recorder starts swaylock.
+Observe the blue lock surface on each output. While locked, click where each
+terminal was and press `p` followed by Escape. Suspend while the compositor VT
+is active. On wake, inspect both outputs from their first visible frame and
+repeat the input check. The recorder compares the kernel's successful-suspend
+counter when it is available.
+
+The recorder ends its own locker process. Check both screens stay black and
+repeat the clicks and test key. The original clients must remain alive with
+their original counts. A competing native lock request must be refused before
+suspend, after resume and after locker death. Replay the saved protocol and
+input evidence with `tools/wayland-hardware-acceptance.sh --check-lock RECORD`.
+Record any flash of ordinary content or misdirected input as a failure.
+
+The recorder then shuts down that compositor through its private control socket
+and starts a fresh direct compositor on the same seat. It checks the original
+connectors by name, verifies an SHM repaint and starts a fresh Alacritty.
+Move it to each display, click it and press `p` to confirm device input and
+repaint. Both compositor generations must release their Wayland sockets and
+owned XWayland processes on exit.
+
+If connector churn is rejected, retain `compositor.log`, the hotplug log
+excerpt and the output snapshots. The diagnostic includes the old and proposed
+CRTC and configuration for the surviving connector. Record whether clicking
+and repainting on that connector succeeded. A run that cannot demonstrate an
+actual KMS rejection remains open.
 
 ## Incremental LightDM dogfood
 

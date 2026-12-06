@@ -748,8 +748,8 @@ impl DirectLoopData {
                 || existing.state.scale != planned.state.scale
             {
                 return Err(WaylandError::Renderer(format!(
-                    "hotplug changed the active KMS assignment for {}; rollback support is required",
-                    planned.state.name
+                    "hotplug changed the active KMS assignment for {}: active CRTC {:?} {:?}, proposed CRTC {:?} {:?}; rollback support is required",
+                    planned.state.name, existing.crtc, existing.state, planned.crtc, planned.state
                 )));
             }
         }

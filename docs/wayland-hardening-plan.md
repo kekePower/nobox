@@ -64,6 +64,8 @@ Use the guarded W4 procedure on a disposable local VT with two physical outputs.
 
 Also exercise a native session locker on both outputs. Verify no ordinary content or input becomes accessible during resume, and test locker death on a disposable session. Check clean exit removes sockets, ends the owned XWayland generation and returns device access. Start a fresh direct session to confirm reacquisition.
 
+**6 December 2026 preparation on spurven.** The recorder now checks a native locker through suspend and locker death, then starts a second direct compositor to verify both connectors and input. In a private Xvfb session the staged swaylock signaled readiness, the compositor refused a competing locker both before and after locker death, and a fresh compositor repainted an SHM client. Inventory found the GTX 1660 SUPER with DVI-D-1 and HDMI-A-1 connected. The dev build and check preset passed. Of 80 CTest cases, 79 passed on the first run. X11 session recovery missed its manager-replacement deadline and passed on an isolated rerun. The operator deferred the physical run. W4 remains open. [Physical checkpoints](wayland-hardware-acceptance.md#locked-resume-locker-death-and-device-reacquisition)
+
 **Exit.** Retain a completed W4 record with date, host, GPU/driver, kernel, connectors and artifact location, plus the native-lock result. A skipped device transition or a setup that cannot produce a real KMS rejection leaves W4 open. The earlier desk and nested work can land independently.
 
 ## 5. Decide whether this build is ready for daily use
