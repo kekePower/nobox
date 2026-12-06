@@ -37,7 +37,14 @@ if [[ ${NOBOX_BROWSER_PRIVATE_BUS:-0} != 1 ]]; then
     fi
     sed -n '1,400p' "$session_log"
     rm -f -- "$session_log"
-    rm -rf -- "$private_bus_root"
+    # The portal can still be releasing its FUSE mount after the bus exits.
+    for _ in {1..20}; do
+        if rm -rf --one-file-system -- "$private_bus_root" 2>/dev/null; then
+            exit "$status"
+        fi
+        sleep 0.1
+    done
+    rm -rf --one-file-system -- "$private_bus_root"
     exit "$status"
 fi
 

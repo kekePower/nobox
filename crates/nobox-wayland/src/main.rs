@@ -280,7 +280,9 @@ fn doctor_direct(path: &Path) -> Result<()> {
         "[ok] libinput event nodes discovered: {}",
         diagnostics.input_devices.len()
     );
-    if let Some(xwayland) = &diagnostics.xwayland {
+    if !cfg!(feature = "xwayland") {
+        println!("[info] optional XWayland: disabled at build time");
+    } else if let Some(xwayland) = &diagnostics.xwayland {
         println!("[info] optional XWayland: {}", xwayland.display());
     } else {
         println!("[info] optional XWayland: not found (W7 remains optional)");

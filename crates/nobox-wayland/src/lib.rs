@@ -11965,20 +11965,19 @@ impl Compositor {
     }
 
     fn configure_client_geometry(&mut self, id: PolicyClientId, geometry: Geometry) {
-        if self.clients.set_geometry(id, geometry) {
-            if let Some(toplevel) = self.toplevel_for_client(id) {
-                self.apply_state_geometry(&toplevel, geometry, None, false);
-            }
-            #[cfg(feature = "xwayland")]
-            if let Some(window) = self.x11_for_client(id) {
-                self.configure_x11_request(
-                    &window,
-                    Some(geometry.x),
-                    Some(geometry.y),
-                    Some(geometry.width),
-                    Some(geometry.height),
-                );
-            }
+        let changed = self.clients.set_geometry(id, geometry);
+        if changed && let Some(toplevel) = self.toplevel_for_client(id) {
+            self.apply_state_geometry(&toplevel, geometry, None, false);
+        }
+        #[cfg(feature = "xwayland")]
+        if changed && let Some(window) = self.x11_for_client(id) {
+            self.configure_x11_request(
+                &window,
+                Some(geometry.x),
+                Some(geometry.y),
+                Some(geometry.width),
+                Some(geometry.height),
+            );
         }
         self.sync_focus_and_stacking();
     }
@@ -12227,29 +12226,30 @@ impl Compositor {
     }
 
     fn apply_client_fullscreen(&mut self, id: PolicyClientId, enabled: bool) {
-        if let Some(geometry) =
+        let Some(geometry) =
             self.clients
                 .set_fullscreen(id, enabled, self.primary_output().geometry)
-        {
-            if let Some(toplevel) = self.toplevel_for_client(id) {
-                self.apply_state_geometry(
-                    &toplevel,
-                    geometry,
-                    Some(xdg_toplevel::State::Fullscreen),
-                    enabled,
-                );
-            }
-            #[cfg(feature = "xwayland")]
-            if let Some(window) = self.x11_for_client(id) {
-                let _ = window.set_fullscreen(enabled);
-                self.configure_x11_request(
-                    &window,
-                    Some(geometry.x),
-                    Some(geometry.y),
-                    Some(geometry.width),
-                    Some(geometry.height),
-                );
-            }
+        else {
+            return;
+        };
+        if let Some(toplevel) = self.toplevel_for_client(id) {
+            self.apply_state_geometry(
+                &toplevel,
+                geometry,
+                Some(xdg_toplevel::State::Fullscreen),
+                enabled,
+            );
+        }
+        #[cfg(feature = "xwayland")]
+        if let Some(window) = self.x11_for_client(id) {
+            let _ = window.set_fullscreen(enabled);
+            self.configure_x11_request(
+                &window,
+                Some(geometry.x),
+                Some(geometry.y),
+                Some(geometry.width),
+                Some(geometry.height),
+            );
         }
     }
 
@@ -15189,61 +15189,13 @@ impl
             zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { .. }
                 if policy.operations().fullscreenable =>
             {
-                if let Some(geometry) =
-                    state
-                        .clients
-                        .set_fullscreen(data.id, true, state.primary_output().geometry)
-                {
-                    if let Some(surface) = state.toplevel_for_client(data.id) {
-                        state.apply_state_geometry(
-                            &surface,
-                            geometry,
-                            Some(xdg_toplevel::State::Fullscreen),
-                            true,
-                        );
-                    }
-                    #[cfg(feature = "xwayland")]
-                    if let Some(window) = state.x11_for_client(data.id) {
-                        let _ = window.set_fullscreen(true);
-                        state.configure_x11_request(
-                            &window,
-                            Some(geometry.x),
-                            Some(geometry.y),
-                            Some(geometry.width),
-                            Some(geometry.height),
-                        );
-                    }
-                }
+                state.apply_client_fullscreen(data.id, true);
                 state.sync_focus_and_stacking();
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen
                 if policy.operations().fullscreenable =>
             {
-                if let Some(geometry) =
-                    state
-                        .clients
-                        .set_fullscreen(data.id, false, state.primary_output().geometry)
-                {
-                    if let Some(surface) = state.toplevel_for_client(data.id) {
-                        state.apply_state_geometry(
-                            &surface,
-                            geometry,
-                            Some(xdg_toplevel::State::Fullscreen),
-                            false,
-                        );
-                    }
-                    #[cfg(feature = "xwayland")]
-                    if let Some(window) = state.x11_for_client(data.id) {
-                        let _ = window.set_fullscreen(false);
-                        state.configure_x11_request(
-                            &window,
-                            Some(geometry.x),
-                            Some(geometry.y),
-                            Some(geometry.width),
-                            Some(geometry.height),
-                        );
-                    }
-                }
+                state.apply_client_fullscreen(data.id, false);
                 state.sync_focus_and_stacking();
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close if policy.operations().closable => {
@@ -18171,14 +18123,20 @@ mod tests {
             OsString::from("wayland-agent-test"),
             SessionRestore::default(),
         );
-        let wakeups = Arc::new(AtomicUsize::new(0));
-        let wakeup_count = Arc::clone(&wakeups);
+        let (wake, pending) = std::sync::mpsc::channel();
         compositor.install_agent_wake(Arc::new(move || {
-            wakeup_count.fetch_add(1, Ordering::AcqRel);
+            let _ = wake.send(());
         }));
+        let dispatch_next = |compositor: &mut Compositor| {
+            pending
+                .recv_timeout(Duration::from_secs(2))
+                .expect("transport wake");
+            compositor.drain_agent_traffic();
+        };
         assert!(socket.exists());
 
         let mut writer = UnixStream::connect(&socket).unwrap();
+        dispatch_next(&mut compositor); // Accept this connection before sending the greeting.
         let mut reader = writer.try_clone().unwrap();
         reader
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -18193,13 +18151,7 @@ mod tests {
             &limits,
         )
         .unwrap();
-        for _ in 0..100 {
-            thread::sleep(Duration::from_millis(5));
-            compositor.drain_agent_traffic();
-            if compositor.agent_state.sessions().next().is_some() {
-                break;
-            }
-        }
+        dispatch_next(&mut compositor);
         let welcome = nobox_agent_wire::read_frame::<AgentServerMessage>(&mut reader, &limits)
             .expect("Wayland greeting response");
         let AgentServerMessage::Welcome(welcome) = welcome else {
@@ -18230,7 +18182,6 @@ mod tests {
                 nobox_agent_wire::Feature::OutputCapture,
             ]
         );
-        assert!(wakeups.load(Ordering::Acquire) > 0);
 
         nobox_agent_wire::write_frame(
             &mut writer,
@@ -18241,13 +18192,7 @@ mod tests {
             &limits,
         )
         .unwrap();
-        for _ in 0..100 {
-            thread::sleep(Duration::from_millis(5));
-            compositor.drain_agent_traffic();
-            if wakeups.load(Ordering::Acquire) > 1 {
-                break;
-            }
-        }
+        dispatch_next(&mut compositor);
         let response = nobox_agent_wire::read_frame::<AgentServerMessage>(&mut reader, &limits)
             .expect("snapshot response");
         let AgentServerMessage::Response(response) = response else {
@@ -18269,10 +18214,7 @@ mod tests {
             &limits,
         )
         .unwrap();
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(5));
-            compositor.drain_agent_traffic();
-        }
+        dispatch_next(&mut compositor);
         let response = nobox_agent_wire::read_frame::<AgentServerMessage>(&mut reader, &limits)
             .expect("subscription response");
         let AgentServerMessage::Response(response) = response else {
@@ -18303,10 +18245,7 @@ mod tests {
             &limits,
         )
         .unwrap();
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(5));
-            compositor.drain_agent_traffic();
-        }
+        dispatch_next(&mut compositor);
         let response = nobox_agent_wire::read_frame::<AgentServerMessage>(&mut reader, &limits)
             .expect("unrealized input response");
         let AgentServerMessage::Response(response) = response else {

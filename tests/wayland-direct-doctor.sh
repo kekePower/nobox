@@ -59,6 +59,13 @@ grep -Fq '[info] timing protocol: wp_presentation v2; 256 feedbacks/client' \
     "$test_dir/doctor.log"
 grep -Fq '[info] inhibition and idle protocols: zwp_keyboard_shortcuts_inhibit_manager_v1 v1 (64 inhibitors/client); zwp_idle_inhibit_manager_v1 v1 (64 inhibitors/client); ext_idle_notifier_v1 v2 (64 notifications/client)' \
     "$test_dir/doctor.log"
+if [[ ${2:-1} == 0 ]]; then
+    grep -Fxq '[info] optional XWayland: disabled at build time' "$test_dir/doctor.log"
+elif command -v Xwayland >/dev/null; then
+    grep -Fxq "[info] optional XWayland: $(command -v Xwayland)" "$test_dir/doctor.log"
+else
+    grep -Fq '[info] optional XWayland: not found' "$test_dir/doctor.log"
+fi
 grep -Fq 'backend capabilities: nested-x11=true, direct=false, session-restore=true' \
     "$test_dir/doctor.log"
 grep -Fq 'ready: yes (direct-session prerequisites; hardware acceptance pending)' \

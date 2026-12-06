@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: staged-install.sh CMAKE BUILD_DIR SOURCE_DIR X11_ENABLED WAYLAND_ENABLED WAYLAND_PROBE WAYLAND_SHELL"
+usage="usage: staged-install.sh CMAKE BUILD_DIR SOURCE_DIR X11_ENABLED WAYLAND_ENABLED WAYLAND_PROBE WAYLAND_SHELL SETTINGS_ENABLED"
 cmake_binary=${1:?$usage}
 build_dir=${2:?$usage}
 source_dir=${3:?$usage}
@@ -9,6 +9,7 @@ x11_enabled=${4:?$usage}
 wayland_enabled=${5:?$usage}
 wayland_probe=${6:-}
 wayland_shell=${7:-}
+settings_enabled=${8:?$usage}
 
 test_dir=$(mktemp -d)
 cleanup() {
@@ -23,6 +24,13 @@ prefix="$test_dir/prefix"
 
 test -x "$prefix/bin/nobox"
 test -x "$prefix/bin/nobox-screenshot"
+if [[ $settings_enabled == 1 ]]; then
+    test -x "$prefix/bin/nobox-settings"
+    test -f "$prefix/share/applications/nobox-settings.desktop"
+else
+    test ! -e "$prefix/bin/nobox-settings"
+    test ! -e "$prefix/share/applications/nobox-settings.desktop"
+fi
 test ! -e "$prefix/bin/nobox-x11"
 test -f "$prefix/share/doc/nobox/examples/config.toml"
 test -f "$prefix/share/doc/nobox/README.md"

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-nobox_binary=${1:?usage: runtime-control.sh /path/to/nobox}
-for dependency in cc xdpyinfo xprop; do
+nobox_binary=${1:?usage: runtime-control.sh /path/to/nobox [test-x11: 0|1]}
+test_x11=${2:-1}
+dependencies=(xdpyinfo)
+if [[ $test_x11 == 1 ]]; then dependencies+=(cc xprop); fi
+for dependency in "${dependencies[@]}"; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
         echo "SKIP: $dependency is required for the runtime-control test"
         exit 77
@@ -32,12 +35,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if ! cc "$(dirname "$0")/x11-forged-control.c" \
-    -o "$test_dir/x11-forged-control" -lX11; then
-    echo "SKIP: X11 development libraries are required for the runtime-control test"
-    exit 77
-fi
-
 display=
 for number in $(seq 241 260); do
     if ! DISPLAY=":$number" xdpyinfo >/dev/null 2>&1; then
@@ -60,36 +57,44 @@ export XDG_RUNTIME_DIR="$runtime_dir"
 export DISPLAY="$display"
 printf '[panel]\nenabled = false\n' >"$test_dir/config.toml"
 
-"$nobox_binary" --config "$test_dir/config.toml" run --no-autostart \
-    >"$test_dir/x11.log" 2>&1 &
-x11_pid=$!
-backend_pids+=("$x11_pid")
-for _ in $(seq 1 100); do
-    if xprop -root _NOBOX_RUNTIME_INSTANCE 2>/dev/null | grep -q 'nobox'; then break; fi
+if [[ $test_x11 == 1 ]]; then
+    if ! cc "$(dirname "$0")/x11-forged-control.c" \
+        -o "$test_dir/x11-forged-control" -lX11; then
+        echo "SKIP: X11 development libraries are required for the runtime-control test"
+        exit 77
+    fi
+
+    "$nobox_binary" --config "$test_dir/config.toml" run --no-autostart \
+        >"$test_dir/x11.log" 2>&1 &
+    x11_pid=$!
+    backend_pids+=("$x11_pid")
+    for _ in $(seq 1 100); do
+        if xprop -root _NOBOX_RUNTIME_INSTANCE 2>/dev/null | grep -q 'nobox'; then break; fi
+        kill -0 "$x11_pid"
+        sleep 0.02
+    done
+    x11_records=("$runtime_dir"/nobox/x11-*.toml)
+    x11_sockets=("$runtime_dir"/nobox/x11-*.sock)
+    [[ ${#x11_records[@]} -eq 1 && ${#x11_sockets[@]} -eq 1 ]]
+    [[ $(stat -c '%a' "${x11_records[0]}") == 600 ]]
+    [[ $(stat -c '%a' "${x11_sockets[0]}") == 600 ]]
+    kill -HUP "$x11_pid"
+    sleep 0.05
     kill -0 "$x11_pid"
-    sleep 0.02
-done
-x11_records=("$runtime_dir"/nobox/x11-*.toml)
-x11_sockets=("$runtime_dir"/nobox/x11-*.sock)
-[[ ${#x11_records[@]} -eq 1 && ${#x11_sockets[@]} -eq 1 ]]
-[[ $(stat -c '%a' "${x11_records[0]}") == 600 ]]
-[[ $(stat -c '%a' "${x11_sockets[0]}") == 600 ]]
-kill -HUP "$x11_pid"
-sleep 0.05
-kill -0 "$x11_pid"
-"$test_dir/x11-forged-control"
-sleep 0.05
-if ! kill -0 "$x11_pid" 2>/dev/null; then
-    echo "forged X11 runtime-control message stopped nobox" >&2
-    exit 1
+    "$test_dir/x11-forged-control"
+    sleep 0.05
+    if ! kill -0 "$x11_pid" 2>/dev/null; then
+        echo "forged X11 runtime-control message stopped nobox" >&2
+        exit 1
+    fi
+    "$nobox_binary" --exit
+    wait "$x11_pid"
+    backend_pids=()
+    compgen -G "$runtime_dir/nobox/x11-*" >/dev/null && {
+        echo "X11 runtime files leaked after shutdown" >&2
+        exit 1
+    }
 fi
-"$nobox_binary" --exit
-wait "$x11_pid"
-backend_pids=()
-compgen -G "$runtime_dir/nobox/x11-*" >/dev/null && {
-    echo "X11 runtime files leaked after shutdown" >&2
-    exit 1
-}
 
 start_wayland() {
     local log=$1
@@ -152,4 +157,4 @@ backend_pids=()
 [[ $(cat "$host_state") == 'preserve host state' ]]
 test -s "$test_dir/nested-state/nobox/session.toml"
 
-echo "authenticated X11 wakeups and typed X11/Wayland runtime control checks passed"
+echo "runtime control checks passed for the enabled backends"

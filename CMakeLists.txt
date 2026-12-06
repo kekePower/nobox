@@ -188,7 +188,7 @@ else()
                    "calls will fail closed without affecting the agent seat")
 endif()
 
-if(NOBOX_SETTINGS_FOUND)
+if(NOBOX_BUILD_SETTINGS AND NOBOX_SETTINGS_FOUND)
     set(NOBOX_SETTINGS_EXECUTABLE
         "${CARGO_TARGET_DIR}/${CARGO_PROFILE}/nobox-settings")
     list(APPEND NOBOX_CARGO_PACKAGES --package nobox-settings)
@@ -250,7 +250,7 @@ if(NOBOX_BUILD_WAYLAND)
         "${NOBOX_WAYLAND_PROBE}")
     add_dependencies(nobox nobox-wayland)
 endif()
-if(NOBOX_SETTINGS_FOUND)
+if(NOBOX_SETTINGS_EXECUTABLE)
     add_custom_target(nobox-settings ALL DEPENDS "${NOBOX_SETTINGS_EXECUTABLE}")
 endif()
 
@@ -287,7 +287,7 @@ add_custom_target(check
     COMMENT "Formatting, linting, and testing the Rust workspace"
     USES_TERMINAL
 )
-if(NOBOX_SETTINGS_FOUND)
+if(TARGET nobox-settings)
     add_custom_target(check-settings
         COMMAND "${CMAKE_COMMAND}" -E env ${NOBOX_CARGO_ENV}
                 "${CARGO_EXECUTABLE}" clippy --package nobox-settings
@@ -419,7 +419,7 @@ if(TARGET nobox-wayland)
         NAME wayland-direct-doctor
         COMMAND "${BASH_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/tests/wayland-direct-doctor.sh"
-                "${NOBOX_EXECUTABLE}"
+                "${NOBOX_EXECUTABLE}" "$<BOOL:${NOBOX_BUILD_XWAYLAND}>"
     )
     set_tests_properties(wayland-direct-doctor PROPERTIES
         LABELS "integration;wayland" SKIP_RETURN_CODE 77 TIMEOUT 15)
@@ -493,10 +493,13 @@ if(TARGET nobox-wayland)
     add_test(
         NAME runtime-control
         COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/runtime-control.sh"
-                "${NOBOX_EXECUTABLE}"
+                "${NOBOX_EXECUTABLE}" "$<BOOL:${NOBOX_BUILD_X11}>"
     )
     set_tests_properties(runtime-control PROPERTIES
-        LABELS "integration;x11;wayland" SKIP_RETURN_CODE 77 TIMEOUT 30)
+        LABELS "integration;wayland" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(TARGET nobox-x11)
+        set_property(TEST runtime-control APPEND PROPERTY LABELS x11)
+    endif()
     if(NOBOX_BUILD_XWAYLAND)
         if(TARGET nobox-panel AND TARGET nobox-settings AND XVFB_RUN_EXECUTABLE AND PYTHON3_EXECUTABLE)
             add_test(
@@ -525,7 +528,7 @@ add_test(
             "${CMAKE_COMMAND}" "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}"
             "${NOBOX_BUILD_X11}" "${NOBOX_BUILD_WAYLAND}"
             "${NOBOX_WAYLAND_PROBE}"
-            "${NOBOX_WAYLAND_SHELL_EXECUTABLE}"
+            "${NOBOX_WAYLAND_SHELL_EXECUTABLE}" "$<TARGET_EXISTS:nobox-settings>"
 )
 set_tests_properties(staged-install PROPERTIES
     LABELS "integration;install" SKIP_RETURN_CODE 77 TIMEOUT 75)

@@ -70,6 +70,8 @@ Also exercise a native session locker on both outputs. Verify no ordinary conten
 
 ## 5. Decide whether this build is ready for daily use
 
+**6 December 2026 decision. Hold.** The working-day run is prepared on spurven. Physical VT, two-output and W4 observations are still open. Daily-use acceptance requires two fresh LightDM sessions and a working day on the same executable that passes W4. The [release acceptance record](wayland-release-acceptance.md) tracks the candidate, automated results and outstanding observations.
+
 Use the same candidate for a working day, including two fresh logins, terminal and browser work, a Settings reload, clipboard transfer between native and X11 apps, lock/unlock, and a clean logout. Record duration, interruptions, recovery actions and outstanding defects. A stuck seat, forced restart, lost input, exposed locked content, or unrecovered output blocks acceptance. Repeat the affected gates and the working-day run after a blocker fix.
 
 Re-run the default build and full suite, the X11-only and Wayland-without-XWayland matrices, and staged-install smoke tests. Use the configurations in the release record. For the default gate run:
