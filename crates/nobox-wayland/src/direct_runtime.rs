@@ -47,7 +47,6 @@ use smithay::{
                 render_elements,
                 solid::SolidColorRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-                utils::{Relocate, RelocateRenderElement},
             },
             gles::{GlesRenderer, GlesTexture},
             multigpu::{GpuManager, gbm::GbmGlesBackend},
@@ -101,7 +100,7 @@ render_elements! {
     Scene=SceneRenderElement<R>,
     Surface=WaylandSurfaceRenderElement<R>,
     Memory=MemoryRenderBufferRenderElement<R>,
-    Solid=RelocateRenderElement<SolidColorRenderElement>,
+    Solid=SolidColorRenderElement,
 }
 
 impl<R> std::fmt::Debug for DirectRenderElement<R>
@@ -186,7 +185,37 @@ struct DirectSurface {
     global: GlobalId,
     drm_output: DirectDrmOutput,
     state: DirectOutputState,
-    frame_pending: bool,
+    frame: OutputFrame,
+}
+
+#[derive(Default)]
+struct OutputFrame {
+    dirty: bool,
+    pending: bool,
+    submitted: u64,
+    completed: u64,
+}
+
+impl OutputFrame {
+    fn needs_render(&mut self, scene_changed: bool) -> bool {
+        self.dirty |= scene_changed;
+        self.ready()
+    }
+
+    fn ready(&self) -> bool {
+        self.dirty && !self.pending
+    }
+
+    fn rendered(&mut self, queued: bool) {
+        self.dirty = false;
+        self.pending = queued;
+        self.submitted += u64::from(queued);
+    }
+
+    fn presented(&mut self) {
+        self.completed += u64::from(self.pending);
+        self.pending = false;
+    }
 }
 
 struct DirectLoopData {
@@ -290,9 +319,6 @@ impl DirectLoopData {
     }
 
     fn render_output(&mut self, output_index: usize) -> Result<bool, WaylandError> {
-        if !self.backend.active || self.backend.outputs[output_index].frame_pending {
-            return Ok(false);
-        }
         let output = self.backend.outputs[output_index].output.clone();
         let geometry = self
             .compositor
@@ -300,8 +326,6 @@ impl DirectLoopData {
             .output_geometry(&output)
             .ok_or_else(|| WaylandError::Renderer("direct output is not mapped".to_owned()))?;
         let output_scale = output.current_scale().fractional_scale();
-        let output_offset = Point::<i32, Logical>::from((-geometry.loc.x, -geometry.loc.y))
-            .to_physical_precise_round(output_scale);
         let mut renderer = self
             .backend
             .gpus
@@ -382,10 +406,10 @@ impl DirectLoopData {
                     .overlay_elements(fallback_cursor)
                     .into_iter()
                     .map(|element| {
-                        DirectRenderElement::from(RelocateRenderElement::from_element(
+                        DirectRenderElement::from(super::solid_for_output(
                             element,
-                            output_offset,
-                            Relocate::Relative,
+                            geometry.loc,
+                            output_scale,
                         ))
                     }),
             );
@@ -410,7 +434,6 @@ impl DirectLoopData {
             )
             .map_err(|error| WaylandError::Renderer(format!("DRM render failed: {error}")))?;
         if result.is_empty {
-            self.compositor.redraw_needed = false;
             return Ok(false);
         }
         if result.needs_sync()
@@ -426,7 +449,6 @@ impl DirectLoopData {
             .drm_output
             .queue_frame(())
             .map_err(|error| WaylandError::Renderer(format!("KMS frame queue failed: {error}")))?;
-        self.backend.outputs[output_index].frame_pending = true;
         self.rendered_frames = self.rendered_frames.saturating_add(1);
         Ok(true)
     }
@@ -449,16 +471,14 @@ impl DirectLoopData {
             service_agent_captures::<_, GlesTexture>(&mut renderer, &mut self.compositor);
         }
         let mut rendered = false;
-        let mut waiting = false;
+        let scene_changed = std::mem::take(&mut self.compositor.redraw_needed);
         for output_index in 0..self.backend.outputs.len() {
-            if self.backend.outputs[output_index].frame_pending {
-                waiting = true;
-                continue;
+            let frame = &mut self.backend.outputs[output_index].frame;
+            if frame.needs_render(scene_changed) {
+                let queued = self.render_output(output_index)?;
+                self.backend.outputs[output_index].frame.rendered(queued);
+                rendered |= queued;
             }
-            rendered |= self.render_output(output_index)?;
-        }
-        if !waiting {
-            self.compositor.redraw_needed = false;
         }
         Ok(rendered)
     }
@@ -803,7 +823,7 @@ impl DirectLoopData {
                 global,
                 drm_output,
                 state: selected.state,
-                frame_pending: false,
+                frame: OutputFrame::default(),
             });
         }
 
@@ -1081,7 +1101,7 @@ where
             global,
             drm_output,
             state: selected.state,
-            frame_pending: false,
+            frame: OutputFrame::default(),
         });
     }
     let default_feedback =
@@ -1210,7 +1230,7 @@ where
                 data.backend.output_manager.pause();
                 data.backend.active = false;
                 for output in &mut data.backend.outputs {
-                    output.frame_pending = false;
+                    output.frame.pending = false;
                 }
                 info!(seat = %data.backend.session.seat(), "direct Wayland session paused");
             }
@@ -1249,7 +1269,7 @@ where
                     data.fail(format!("KMS frame completion failed: {error}"));
                     return;
                 }
-                data.backend.outputs[output_index].frame_pending = false;
+                data.backend.outputs[output_index].frame.presented();
                 let output = data.backend.outputs[output_index].output.clone();
                 data.compositor.finish_frame_callbacks_for_output(&output);
             }
@@ -1309,6 +1329,8 @@ where
 
     println!("ready: {}", socket_name.to_string_lossy());
     data.render()?;
+    let mut dispatches = 0_u64;
+    let mut last_stats = Instant::now();
     while data.running {
         event_loop
             .dispatch(Some(Duration::from_millis(16)), &mut data)
@@ -1373,7 +1395,7 @@ where
             .backend
             .outputs
             .iter()
-            .all(|output| !output.frame_pending);
+            .all(|output| !output.frame.pending);
         if data.reload_requested && outputs_idle {
             data.reload_requested = false;
             match reload_config() {
@@ -1391,8 +1413,23 @@ where
         }
         data.compositor.sync_agent_events();
         data.compositor.flush_agent_events();
-        if data.compositor.redraw_needed && !data.reload_requested {
+        if !data.reload_requested
+            && (data.compositor.redraw_needed
+                || (data.backend.active && data.backend.outputs.iter().any(|o| o.frame.ready())))
+        {
             data.render()?;
+        }
+        if tracing::enabled!(target: "nobox_wayland::frame_stats", tracing::Level::DEBUG) {
+            dispatches += 1;
+            if last_stats.elapsed() >= Duration::from_secs(1) {
+                for output in &data.backend.outputs {
+                    debug!(target: "nobox_wayland::frame_stats",
+                        output = %output.output.name(), dispatches,
+                        submitted = output.frame.submitted, completed = output.frame.completed,
+                        "direct frame counters");
+                }
+                last_stats = Instant::now();
+            }
         }
         display
             .flush_clients()
@@ -2042,6 +2079,24 @@ const fn smithay_transform(transform: OutputTransform) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_output_retains_damage_through_an_empty_render_on_its_neighbor() {
+        let mut left = OutputFrame::default();
+        let mut right = OutputFrame::default();
+        left.rendered(true);
+        assert!(!left.needs_render(true));
+        assert!(right.needs_render(true));
+        right.rendered(false);
+        left.presented();
+        assert!(left.ready());
+        assert!(!right.ready());
+        left.rendered(true);
+        left.presented();
+        assert!(!left.ready());
+        assert_eq!((left.submitted, left.completed), (2, 2));
+        assert_eq!((right.submitted, right.completed), (0, 0));
+    }
 
     #[test]
     fn drm_handoff_retry_is_limited_to_temporary_errors() {

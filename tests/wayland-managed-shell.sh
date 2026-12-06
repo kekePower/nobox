@@ -629,6 +629,7 @@ enabled = true
 position = "top"
 height = 30
 items = ["workspaces"]
+clock_format = "%S"
 
 [theme]
 font = "DejaVu Sans"
@@ -636,7 +637,7 @@ font = "DejaVu Sans"
 [workspaces]
 names = ["one", "two", "three"]
 EOF
-        env -u DISPLAY XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$socket" \
+        env -u DISPLAY WAYLAND_DEBUG=client XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$socket" \
             "$panel_fixture" --backend wayland --config "$test_dir/panel.toml" --ready \
             >"$test_dir/wayland-panel" 2>&1 &
         panel_pid=$!
@@ -648,6 +649,14 @@ EOF
         if ! grep -Fxq ready "$test_dir/wayland-panel" || ! kill -0 "$panel_pid" 2>/dev/null; then
             echo "native Wayland panel did not commit its first drawable buffer" >&2
             cat "$test_dir/wayland-panel" >&2
+            exit 1
+        fi
+        # Let initial workspace events settle, then cross two clock ticks.
+        sleep 1
+        attaches=$(grep -Ec 'wl_surface[#@][0-9]+\.attach\(' "$test_dir/wayland-panel")
+        sleep 2.2
+        if [[ $(grep -Ec 'wl_surface[#@][0-9]+\.attach\(' "$test_dir/wayland-panel") != "$attaches" ]]; then
+            echo "a hidden clock caused new panel buffers on a static desktop" >&2
             exit 1
         fi
         DISPLAY="$display" XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$socket" \

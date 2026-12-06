@@ -3619,6 +3619,32 @@ fn solid_geometry_element_with_alpha(
     ))
 }
 
+/// Project compositor artwork from global logical coordinates to output pixels.
+fn solid_for_output(
+    element: SolidColorRenderElement,
+    origin: Point<i32, Logical>,
+    scale: f64,
+) -> SolidColorRenderElement {
+    use smithay::backend::renderer::element::Element as _;
+    let rect = element.geometry(1.0.into()).to_logical(1);
+    if origin == (0, 0).into() && scale == 1.0 {
+        return element;
+    }
+    let local = rect.loc - origin;
+    // Round shared edges identically, including on fractional-scale outputs.
+    let pixels = smithay::utils::Rectangle::from_extremities(
+        local.to_physical_precise_round(scale),
+        (local + rect.size).to_physical_precise_round(scale),
+    );
+    SolidColorRenderElement::new(
+        element.id().clone(),
+        pixels,
+        element.current_commit(),
+        element.color(),
+        element.kind(),
+    )
+}
+
 fn frame_context_at(
     client: PolicyClient,
     extents: DecorationExtents,
@@ -4061,7 +4087,7 @@ render_elements! {
 render_elements! {
     SceneRenderElement<R> where R: ImportAll;
     Surface=WaylandSurfaceRenderElement<R>,
-    Solid=RelocateRenderElement<SolidColorRenderElement>,
+    Solid=SolidColorRenderElement,
 }
 
 render_elements! {
@@ -12970,9 +12996,6 @@ impl Compositor {
             }
         }
 
-        let decoration_offset =
-            Point::<i32, Logical>::from((-output_geometry.loc.x, -output_geometry.loc.y))
-                .to_physical_precise_round(output_scale);
         for window in self.space.elements_for_output(output).rev() {
             let Some(location) = self.space.element_location(window) else {
                 continue;
@@ -12998,10 +13021,10 @@ impl Compositor {
                     self.client_decoration_elements(Some(managed.id))
                         .into_iter()
                         .map(|element| {
-                            SceneRenderElement::from(RelocateRenderElement::from_element(
+                            SceneRenderElement::from(solid_for_output(
                                 element,
-                                decoration_offset,
-                                Relocate::Relative,
+                                output_geometry.loc,
+                                output_scale,
                             ))
                         }),
                 );
@@ -17532,6 +17555,21 @@ mod tests {
             overlay_elements.first().map(|element| element.kind()),
             Some(Kind::Cursor)
         );
+    }
+
+    #[test]
+    fn overlay_rectangles_share_pixel_edges_on_a_scaled_secondary_output() {
+        let origin = (1920, -100).into();
+        let project = |x, w| {
+            let solid =
+                solid_geometry_element(Geometry::new(x, -97, w, 10), [1.0; 4], Kind::Unspecified)
+                    .unwrap();
+            solid_for_output(solid, origin, 1.5).geometry(1.5.into())
+        };
+        let row = project(1921, 3);
+        assert_eq!(row.loc, (2, 5).into());
+        assert_eq!(row.size, (4, 15).into());
+        assert_eq!(row.loc.x + row.size.w, project(1924, 1).loc.x);
     }
 
     #[test]

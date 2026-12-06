@@ -394,9 +394,12 @@ impl Panel {
         if self.width == 0 || self.height == 0 || self.buffers.len() >= MAX_BACKING_BUFFERS {
             return Ok(());
         }
-        let clock = Local::now()
-            .format(&self.config.panel.clock_format)
-            .to_string();
+        let panel = &self.config.panel;
+        let clock = if panel.show_clock && panel.items.contains(&PanelItem::Clock) {
+            Local::now().format(&panel.clock_format).to_string()
+        } else {
+            String::new()
+        };
         let key = format!(
             "{}x{}:{:?}:{:?}:{}",
             self.width,

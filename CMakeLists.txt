@@ -498,6 +498,16 @@ if(TARGET nobox-wayland)
     set_tests_properties(runtime-control PROPERTIES
         LABELS "integration;x11;wayland" SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(NOBOX_BUILD_XWAYLAND)
+        if(TARGET nobox-panel AND TARGET nobox-settings AND XVFB_RUN_EXECUTABLE AND PYTHON3_EXECUTABLE)
+            add_test(
+                NAME wayland-session-continuity
+                COMMAND "${XVFB_RUN_EXECUTABLE}" -a "${BASH_EXECUTABLE}"
+                        "${CMAKE_SOURCE_DIR}/tests/wayland-session-continuity.sh"
+                        "${NOBOX_EXECUTABLE}" "${NOBOX_SETTINGS_EXECUTABLE}" "${NOBOX_PANEL_EXECUTABLE}"
+            )
+            set_tests_properties(wayland-session-continuity PROPERTIES
+                LABELS "integration;wayland;xwayland" SKIP_RETURN_CODE 77 TIMEOUT 65)
+        endif()
         add_test(
             NAME wayland-xwayland-lifecycle
             COMMAND "${BASH_EXECUTABLE}"
