@@ -117,13 +117,38 @@ operate a recorder from a second TTY. Keep the separate **nobox** X11 session
 installed as the login-screen fallback, and keep remote access available until
 VT switching has been observed on the machine.
 
-For an incremental run, select **nobox (Wayland)** at LightDM, confirm both
-outputs paint, move the pointer across both outputs, open a root menu on each
-output, launch one native Wayland client and one XWayland client, and try one
-Ctrl+Alt+F-key switch and return. If any step fails, remotely restart LightDM
-and choose **nobox**; record the failure as dogfood evidence rather than marking
-W4 accepted. Suspend/resume remains part of a future guarded release record and
-may be performed on another suitable machine.
+### Three-cycle VT test
+
+1. From the current login, check the installed session entries and run their
+   selector with `--backend wayland --version` and `--backend x11 --version`.
+   Confirm each reports the intended installed backend. Record the Wayland
+   executable's SHA-256, host, kernel, connector names and configured keyboard
+   layout. A leftover `bin/nobox-wayland` from an older install can reject
+   `--backend` before the compositor ever opens the seat.
+2. Save work and select **nobox (Wayland)** at LightDM. In a terminal run
+   `loginctl show-session "$XDG_SESSION_ID" -p Type -p VTNr -p Seat`. Record
+   the Wayland VT number for the return chord. Open a native terminal and an
+   XTerm on the compositor-owned XWayland display, one on each output. Run
+   `echo "$$"` in both shells and retain the two PIDs. Check both screens
+   repaint and that a root menu opens under the pointer on each.
+3. Press Ctrl+Alt+Fn for a different text VT. Release all modifiers there and
+   confirm the text console is visible. Return to the recorded Wayland VT.
+   Click each terminal and type `echo "$$" æøå` on the Norwegian layout.
+   Check the output appears on the intended screen, both PIDs match, and the
+   characters arrive without a stuck Ctrl or Alt. Repeat for **three
+   consecutive round trips**, recording the time, target VT and result for
+   each. Stop on the first failure.
+4. Log out normally, observe the LightDM greeter, select **nobox**, and confirm
+   `loginctl show-session "$XDG_SESSION_ID" -p Type` reports `Type=x11`.
+   Record whether manual recovery was needed. A forced display-manager restart
+   ends the attempt as a failure.
+
+For a failure, retain the first missing observation and timestamp. Match it
+against the session log entries `requested direct-session VT switch`,
+`direct Wayland session paused` and `direct Wayland session resumed`.
+Record the first visible repaint and successful click per output separately.
+A request can succeed while the active VT, rendering or client input fails to
+recover. Keep ordinary keystrokes out of diagnostic logs.
 
 For the known Terminology 1.14/EFL 1.28 EGL incompatibility on this host, use
 `ELM_ENGINE=wayland_shm terminology` as the native client and

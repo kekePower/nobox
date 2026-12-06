@@ -35,12 +35,12 @@ case $0 in
 esac
 launcher_dir=$(CDPATH= cd -- "$(dirname -- "$launcher")" 2>/dev/null && pwd -P)
 
-# The first location is the Cargo build tree. The second is the installed
-# bin/../libexec/nobox layout and works with staged installation prefixes.
-executable=$launcher_dir/nobox-$backend
-if [ ! -x "$executable" ]; then
-    executable=$(dirname -- "$launcher_dir")/libexec/nobox/nobox-$backend
-fi
+# CMake installs the selector in bin and its backends in libexec/nobox.
+# Older installs can leave a different program called nobox-wayland in bin.
+case ${launcher_dir##*/} in
+    bin) executable=$launcher_dir/../libexec/nobox/nobox-$backend ;;
+    *)   executable=$launcher_dir/nobox-$backend ;;  # Cargo profile directory
+esac
 if [ ! -x "$executable" ]; then
     echo "nobox: the '$backend' backend is not installed ($executable)" >&2
     exit 69

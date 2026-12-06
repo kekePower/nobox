@@ -32,6 +32,18 @@ The offline fixture accepts changed registry IDs and output ordering. It rejects
 
 Run the reduced LightDM procedure with one native and one XWayland client. First confirm the installed entries launch the intended binaries. Test Ctrl+Alt+Fn with the affected keyboard layout. If switching fails, trace the first missing transition from translated keysym and chord consumption through `change_vt`, libseat pause, activation, first completed frame and restored input. The code already recognizes F1–F12 and the XF86 VT symbols. A successful request alone does not demonstrate a handoff. Keep diagnostic events bounded and omit ordinary typed keys. [Input handling](../crates/nobox-wayland/src/lib.rs) · [Direct session callbacks](../crates/nobox-wayland/src/direct_runtime.rs)
 
+**6 December preflight on spurven.** LightDM was running Nobox X11 on seat0,
+VT1, with DVI-D-1 and HDMI-A-1 connected and `pc105/no` configured. The
+installed Wayland selector chose an older adjacent `/usr/bin/nobox-wayland`
+which rejected `--backend`. The intended libexec backend accepted the same
+option. The selector fix confines installed dispatch to libexec. An offline
+keymap replay with `compose:rwin` resolved all twelve Ctrl+Alt+Fn chords to
+the expected VT symbols. The dev build, check preset and all 79 CTest cases
+passed. After installing the selector and Wayland candidate, process traces
+confirmed dispatch to the libexec Wayland 0.4.0 and X11 0.3.4 backends.
+The installed Wayland doctor and user configuration check passed. The physical
+round trips and fallback login are deferred. [Three-cycle test](wayland-hardware-acceptance.md#three-cycle-vt-test)
+
 **Exit.** On the named machine, complete three consecutive away/back cycles. After each return both displays repaint, the same native and X11 clients accept input, and released modifiers stay released. Log out to the greeter and log into the X11 fallback. A forced LightDM restart is a failed cycle. Retain the last successful transition and fix that defect before longer physical tests.
 
 ## 3. Fix the interactions that interrupted real work

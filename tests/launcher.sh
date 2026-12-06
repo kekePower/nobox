@@ -41,4 +41,21 @@ if "$test_dir/nobox" --backend invalid >/dev/null 2>"$test_dir/error"; then
 fi
 grep -Fq "unknown backend 'invalid'" "$test_dir/error"
 
+prefix="$test_dir/prefix"
+mkdir -p "$prefix/bin" "$prefix/libexec/nobox"
+cp "$launcher" "$prefix/bin/nobox"
+cp "$test_dir/nobox-x11" "$test_dir/nobox-wayland" "$prefix/libexec/nobox/"
+printf '%s\n' '#!/bin/sh' 'exit 42' >"$prefix/bin/nobox-wayland"
+chmod 700 "$prefix/bin/nobox-wayland"
+
+actual=$("$prefix/bin/nobox" --backend wayland run --tty)
+[[ "$actual" == $'wayland\n--backend\nwayland\nrun\n--tty' ]]
+actual=$("$prefix/bin/nobox" --x11-session)
+[[ "$actual" == $'x11\n--x11-session' ]]
+rm -- "$prefix/libexec/nobox/nobox-wayland"
+status=0
+"$prefix/bin/nobox" --backend wayland run --tty 2>"$test_dir/error" || status=$?
+[[ "$status" == 69 ]]
+grep -Fq "backend is not installed" "$test_dir/error"
+
 echo "backend launcher selection passed"
