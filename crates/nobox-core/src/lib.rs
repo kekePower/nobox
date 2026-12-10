@@ -2077,11 +2077,12 @@ pub fn smart_placement(
         };
     }
 
-    let obstacles = obstacles
+    let mut obstacles = obstacles
         .iter()
         .copied()
         .filter(|obstacle| geometries_intersect(*obstacle, bounds))
         .collect::<Vec<_>>();
+    obstacles.sort_unstable_by_key(|obstacle| obstacle.y);
     let mut x_edges = Vec::with_capacity(2 + 2 * obstacles.len());
     let mut y_edges = Vec::with_capacity(2 + 2 * obstacles.len());
     x_edges.extend([i64::from(bounds.x), geometry_right(bounds)]);
@@ -2096,32 +2097,52 @@ pub fn smart_placement(
     x_edges.dedup();
     y_edges.sort_unstable();
     y_edges.dedup();
+    let width = size.width.max(1);
+    let height = size.height.max(1);
     let xs = placement_axis_candidates(&x_edges, bounds.x, bounds.width, size.width);
     let ys: Vec<_> =
-        placement_axis_candidates(&y_edges, bounds.y, bounds.height, size.height).collect();
+        placement_axis_candidates_with_edge(&y_edges, bounds.y, bounds.height, size.height)
+            .collect();
     let mut best = Geometry::new(bounds.x, bounds.y, size.width, size.height);
     let mut best_score = u128::MAX;
+    let mut column_scratch = [
+        Vec::<(i64, i64, u64)>::with_capacity(obstacles.len()),
+        Vec::<(i64, i64, u64)>::with_capacity(obstacles.len()),
+    ];
 
     'grid: for pair in xs {
-        let columns = pair.map(|x| {
-            x.map(|x| {
-                (
-                    x,
-                    horizontal_placement_overlaps(x, size.width.max(1), &obstacles),
-                )
-            })
-        });
-        for rows in &ys {
-            for (x, column) in columns.iter().flatten() {
+        let mut active_columns = 0usize;
+        let mut column_xs = [0_i32; 2];
+        for x in pair.into_iter().flatten() {
+            fill_horizontal_placement_overlaps(
+                x,
+                width,
+                &obstacles,
+                &mut column_scratch[active_columns],
+            );
+            column_xs[active_columns] = x;
+            active_columns += 1;
+        }
+        let mut column_starts = [0usize; 2];
+        for &(edge, rows) in &ys {
+            let min_remaining_y = edge.saturating_sub(i64::from(height));
+            for col_idx in 0..active_columns {
+                let x = column_xs[col_idx];
+                let column = &column_scratch[col_idx];
+                let start = &mut column_starts[col_idx];
+                while let Some(&(_, obs_bottom, _)) = column.get(*start) {
+                    if obs_bottom <= min_remaining_y {
+                        *start += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let active_column = &column[*start..];
                 for &y in rows.iter().flatten() {
-                    let score = placement_overlap_score_in_column(
-                        y,
-                        size.height.max(1),
-                        column,
-                        best_score,
-                    );
+                    let score =
+                        placement_overlap_score_in_column(y, height, active_column, best_score);
                     if score < best_score {
-                        best = Geometry::new(*x, y, size.width, size.height);
+                        best = Geometry::new(x, y, size.width, size.height);
                         best_score = score;
                     }
                     if score == 0 {
@@ -2147,6 +2168,15 @@ fn placement_axis_candidates(
     span: u32,
     extent: u32,
 ) -> impl Iterator<Item = [Option<i32>; 2]> + '_ {
+    placement_axis_candidates_with_edge(edges, start, span, extent).map(|(_, pair)| pair)
+}
+
+fn placement_axis_candidates_with_edge(
+    edges: &[i64],
+    start: i32,
+    span: u32,
+    extent: u32,
+) -> impl Iterator<Item = (i64, [Option<i32>; 2])> + '_ {
     let limits = i64::from(start)..=i64::from(start) + i64::from(span) - i64::from(extent.max(1));
     let bounded = move |value| {
         i32::try_from(value)
@@ -2160,7 +2190,7 @@ fn placement_axis_candidates(
             // at this position was already visited at an earlier (or this) edge.
             edges[..=index].binary_search(&i64::from(x)).is_err()
         });
-        (direct.is_some() || shifted.is_some()).then_some([direct, shifted])
+        (direct.is_some() || shifted.is_some()).then_some((edge, [direct, shifted]))
     })
 }
 
@@ -2291,39 +2321,46 @@ fn placement_overlap_score_bounded(
     score
 }
 
-fn horizontal_placement_overlaps(
+fn fill_horizontal_placement_overlaps(
     x: i32,
     width: u32,
     obstacles: &[Geometry],
-) -> Vec<(Geometry, u64)> {
-    let right = i64::from(x).saturating_add(i64::from(width));
-    obstacles
-        .iter()
-        .copied()
-        .filter_map(|obstacle| {
-            let overlap = right
-                .min(geometry_right(obstacle))
-                .saturating_sub(i64::from(x).max(i64::from(obstacle.x)));
-            (overlap > 0).then(|| (obstacle, overlap.unsigned_abs()))
-        })
-        .collect()
+    out: &mut Vec<(i64, i64, u64)>,
+) {
+    out.clear();
+    let left = i64::from(x);
+    let right = left.saturating_add(i64::from(width));
+    for &obstacle in obstacles {
+        if obstacle.height == 0 {
+            continue;
+        }
+        let overlap = right
+            .min(geometry_right(obstacle))
+            .saturating_sub(left.max(i64::from(obstacle.x)));
+        if overlap > 0 {
+            let obs_top = i64::from(obstacle.y);
+            out.push((obs_top, geometry_bottom(obstacle), overlap.unsigned_abs()));
+        }
+    }
 }
 
 fn placement_overlap_score_in_column(
     y: i32,
     height: u32,
-    overlaps: &[(Geometry, u64)],
+    overlaps: &[(i64, i64, u64)],
     upper_bound: u128,
 ) -> u128 {
-    let bottom = i64::from(y).saturating_add(i64::from(height));
+    let top = i64::from(y);
+    let bottom = top.saturating_add(i64::from(height));
     let mut score = 0_u128;
-    for (obstacle, width) in overlaps {
-        let overlap = bottom
-            .min(geometry_bottom(*obstacle))
-            .saturating_sub(i64::from(y).max(i64::from(obstacle.y)));
-        if overlap <= 0 {
+    for &(obs_top, obs_bottom, width) in overlaps {
+        if obs_top >= bottom {
+            break;
+        }
+        if obs_bottom <= top {
             continue;
         }
+        let overlap = bottom.min(obs_bottom) - top.max(obs_top);
         // Both factors fit in u32, so the product is exact in u64.
         let area = u128::from(width * overlap.unsigned_abs());
         score = score.saturating_add(area).saturating_add(6_000);
@@ -4951,18 +4988,25 @@ mod tests {
 
     #[test]
     fn placement_column_cache_preserves_exact_overlap_scores() {
-        let obstacles = [
+        let mut obstacles = [
             Geometry::new(-30, 20, 80, 100),
             Geometry::new(45, -10, 150, 70),
             Geometry::new(100, 90, 200, 160),
             Geometry::new(i32::MAX - 10, i32::MAX - 10, u32::MAX, u32::MAX),
         ];
+        obstacles.sort_unstable_by_key(|obstacle| obstacle.y);
+        let mut column = Vec::new();
         for candidate in [
             Geometry::new(0, 0, 120, 90),
             Geometry::new(40, 50, 220, 170),
             Geometry::new(i32::MAX - 20, i32::MAX - 20, 100, 100),
         ] {
-            let column = horizontal_placement_overlaps(candidate.x, candidate.width, &obstacles);
+            fill_horizontal_placement_overlaps(
+                candidate.x,
+                candidate.width,
+                &obstacles,
+                &mut column,
+            );
             assert_eq!(
                 placement_overlap_score(candidate, &obstacles),
                 placement_overlap_score_in_column(
@@ -4972,6 +5016,28 @@ mod tests {
                     u128::MAX,
                 )
             );
+        }
+    }
+
+    #[test]
+    fn smart_placement_is_order_independent_and_ignores_zero_height_obstacles() {
+        let bounds = Geometry::new(0, 0, 800, 600);
+        let obstacles = [
+            Geometry::new(0, 0, 400, 300),
+            Geometry::new(400, 300, 400, 300),
+            Geometry::new(0, 300, 400, 300),
+            Geometry::new(120, 40, 300, 220),
+            Geometry::new(200, 150, 200, 0),
+        ];
+        let mut reversed = obstacles;
+        reversed.reverse();
+        for center_free_space in [false, true] {
+            for size in [Size::new(350, 250), Size::new(500, 400)] {
+                assert_eq!(
+                    smart_placement(size, bounds, &obstacles, center_free_space),
+                    smart_placement(size, bounds, &reversed, center_free_space),
+                );
+            }
         }
     }
 

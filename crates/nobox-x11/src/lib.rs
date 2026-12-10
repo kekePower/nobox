@@ -10,6 +10,7 @@ pub use nobox_runtime::{SessionError, SessionRestore, SessionSnapshot};
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs::File,
@@ -1238,7 +1239,7 @@ pub struct WindowManager {
     atoms: Atoms,
     backend_capabilities: BackendCapabilities,
     config: Config,
-    application_catalog: ApplicationCatalog,
+    application_catalog: RefCell<Option<ApplicationCatalog>>,
     clients: ClientSet,
     application_identities: BTreeMap<ClientId, X11ApplicationIdentity>,
     titles: BTreeMap<ClientId, String>,
@@ -2036,7 +2037,6 @@ impl WindowManager {
                 output_work_areas.insert((output.id, WorkspaceId::new(workspace)), output.geometry);
             }
         }
-        let application_catalog = ApplicationCatalog::discover();
         let mut wm = Self {
             connection,
             screen_index,
@@ -2049,7 +2049,7 @@ impl WindowManager {
             atoms,
             backend_capabilities: BackendCapabilities::X11,
             config,
-            application_catalog,
+            application_catalog: RefCell::new(None),
             clients,
             application_identities: BTreeMap::new(),
             titles: BTreeMap::new(),
@@ -5718,7 +5718,9 @@ impl WindowManager {
         desktop_entry: &str,
         uris: &[String],
     ) -> AgentOutcome {
-        let Some(application) = self.application_catalog.find(desktop_entry).cloned() else {
+        let Some(application) =
+            self.with_application_catalog(|catalog| catalog.find(desktop_entry).cloned())
+        else {
             return AgentOutcome::Error {
                 error: AgentError::new(AgentErrorCode::NoSuchTarget, "no such desktop entry"),
             };
@@ -7499,7 +7501,7 @@ impl WindowManager {
     }
 
     fn reload_config(&mut self, config: Config) -> Result<(), X11Error> {
-        self.application_catalog = ApplicationCatalog::discover();
+        *self.application_catalog.get_mut() = None;
         if config == self.config {
             if config.agent.enabled
                 && (self.agent_seat.is_none() || self.agent_seat_ownership.is_none())
@@ -13377,47 +13379,54 @@ impl WindowManager {
         }
     }
 
+    fn with_application_catalog<T>(&self, f: impl FnOnce(&ApplicationCatalog) -> T) -> T {
+        let mut catalog = self.application_catalog.borrow_mut();
+        let catalog = catalog.get_or_insert_with(ApplicationCatalog::discover);
+        f(catalog)
+    }
+
     fn resolve_applications_menu(&self, definition: &MenuDefinition) -> Option<RuntimeMenu> {
         const MAX_DYNAMIC_ENTRIES: usize = 1_024;
-        let catalog = &self.application_catalog;
-        debug!(
-            applications = catalog.application_count(),
-            skipped = catalog.skipped_files(),
-            "discovered XDG application menu"
-        );
-        let mut entries = Vec::with_capacity(catalog.groups().len());
-        let mut remaining = MAX_DYNAMIC_ENTRIES;
-        for (index, group) in catalog.groups().iter().enumerate() {
-            if remaining <= 1 {
-                break;
+        self.with_application_catalog(|catalog| {
+            debug!(
+                applications = catalog.application_count(),
+                skipped = catalog.skipped_files(),
+                "discovered XDG application menu"
+            );
+            let mut entries = Vec::with_capacity(catalog.groups().len());
+            let mut remaining = MAX_DYNAMIC_ENTRIES;
+            for (index, group) in catalog.groups().iter().enumerate() {
+                if remaining <= 1 {
+                    break;
+                }
+                let application_count = group.applications.len().min(remaining - 1);
+                if application_count == 0 {
+                    continue;
+                }
+                let title = group.category.title();
+                let category = RuntimeMenu {
+                    id: format!("{}:category:{index}", definition.id),
+                    title: title.to_owned(),
+                    entries: group.applications[..application_count]
+                        .iter()
+                        .cloned()
+                        .map(runtime_application)
+                        .collect(),
+                };
+                entries.push(runtime_inline_submenu(title, category));
+                remaining = remaining.saturating_sub(application_count.saturating_add(1));
             }
-            let application_count = group.applications.len().min(remaining - 1);
-            if application_count == 0 {
-                continue;
+            if entries.is_empty() {
+                entries.push(runtime_internal_action(
+                    "No applications found",
+                    RuntimeMenuAction::Dismiss,
+                ));
             }
-            let title = group.category.title();
-            let category = RuntimeMenu {
-                id: format!("{}:category:{index}", definition.id),
-                title: title.to_owned(),
-                entries: group.applications[..application_count]
-                    .iter()
-                    .cloned()
-                    .map(runtime_application)
-                    .collect(),
-            };
-            entries.push(runtime_inline_submenu(title, category));
-            remaining = remaining.saturating_sub(application_count.saturating_add(1));
-        }
-        if entries.is_empty() {
-            entries.push(runtime_internal_action(
-                "No applications found",
-                RuntimeMenuAction::Dismiss,
-            ));
-        }
-        Some(RuntimeMenu {
-            id: definition.id.clone(),
-            title: definition.title.clone(),
-            entries,
+            Some(RuntimeMenu {
+                id: definition.id.clone(),
+                title: definition.title.clone(),
+                entries,
+            })
         })
     }
 

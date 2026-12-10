@@ -1,15 +1,19 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    fs,
     hash::{Hash, Hasher},
+    path::Path,
 };
 
 use fontdb::{Database, Family, Query};
 use fontdue::{Font, FontSettings, Metrics};
+use nobox_config::RgbColor;
 use nobox_core::Geometry;
 use thiserror::Error;
 
 const MAX_CACHED_GLYPHS: usize = 4_096;
+const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Failure to find or parse a usable system font.
 #[derive(Debug, Error)]
@@ -48,9 +52,10 @@ impl Hash for GlyphKey {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct GlyphRaster {
     metrics: Metrics,
+    bitmap: Box<[u8]>,
     runs: Vec<TextRun>,
 }
 
@@ -63,9 +68,15 @@ pub(crate) struct TextRenderer {
 impl TextRenderer {
     /// Loads the configured family with predictable common sans-serif fallbacks.
     pub(crate) fn load(configured_font: &str) -> Result<Self, TextRendererError> {
+        let requested = configured_family(configured_font).unwrap_or("DejaVu Sans");
+        if let Some(font) = try_load_direct_font(requested) {
+            return Ok(Self {
+                font,
+                glyphs: RefCell::new(HashMap::new()),
+            });
+        }
         let mut database = Database::new();
         database.load_system_fonts();
-        let requested = configured_family(configured_font).unwrap_or("DejaVu Sans");
         let families = [
             Family::Name(requested),
             Family::Name("DejaVu Sans"),
@@ -99,9 +110,11 @@ impl TextRenderer {
 
     /// Measures the horizontal advance of text at a whole-pixel Em size.
     pub(crate) fn measure(&self, text: &str, pixels: u16) -> i32 {
-        let pixels = f32::from(pixels.max(1));
+        let em = pixels.max(1);
+        let pixels = f32::from(em);
         let mut width = 0.0_f32;
         let mut previous = None;
+        let glyphs = self.glyphs.borrow();
         for character in text.chars() {
             if let Some(previous) = previous {
                 width += self
@@ -109,7 +122,16 @@ impl TextRenderer {
                     .horizontal_kern(previous, character, pixels)
                     .unwrap_or(0.0);
             }
-            width += self.font.metrics(character, pixels).advance_width;
+            let advance = glyphs
+                .get(&GlyphKey {
+                    character,
+                    pixels: em,
+                })
+                .map_or_else(
+                    || self.font.metrics(character, pixels).advance_width,
+                    |glyph| glyph.metrics.advance_width,
+                );
+            width += advance;
             previous = Some(character);
         }
         width.ceil().clamp(0.0, i32::MAX as f32) as i32
@@ -143,7 +165,11 @@ impl TextRenderer {
                         .unwrap_or(0.0),
                 );
             }
-            let glyph = self.glyph(character, pixels);
+            self.ensure_glyph(character, pixels);
+            let glyphs = self.glyphs.borrow();
+            let Some(glyph) = glyphs.get(&GlyphKey { character, pixels }) else {
+                continue;
+            };
             let glyph_x = pen_x.round() as i32;
             let glyph_top = baseline.round() as i32
                 - i32::try_from(glyph.metrics.height).unwrap_or(i32::MAX)
@@ -173,10 +199,102 @@ impl TextRenderer {
         output
     }
 
-    fn glyph(&self, character: char, pixels: u16) -> GlyphRaster {
+    /// Draws anti-aliased text directly into an `Argb8888` pixel buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_argb8888(
+        &self,
+        pixels: &mut [u32],
+        stride: usize,
+        surface_height: usize,
+        origin_x: i32,
+        clip: Geometry,
+        text: &str,
+        color: RgbColor,
+        em: u16,
+    ) {
+        if clip.width == 0 || clip.height == 0 {
+            return;
+        }
+        let em = em.max(1);
+        let em_f32 = f32::from(em);
+        let line = self.font.horizontal_line_metrics(em_f32);
+        let line_height = line.map_or(em_f32, |metrics| metrics.ascent - metrics.descent);
+        let ascent = line.map_or(em_f32 * 0.8, |metrics| metrics.ascent);
+        let baseline = f64::from(clip.y)
+            + (f64::from(clip.height) - f64::from(line_height)).max(0.0) / 2.0
+            + f64::from(ascent);
+        let clip_left = clip.x.max(0);
+        let clip_top = clip.y.max(0);
+        let clip_right = i64::from(clip.x)
+            .saturating_add(i64::from(clip.width))
+            .min(i64::try_from(stride).unwrap_or(i64::MAX)) as i32;
+        let clip_bottom = i64::from(clip.y)
+            .saturating_add(i64::from(clip.height))
+            .min(i64::try_from(surface_height).unwrap_or(i64::MAX))
+            as i32;
+        if clip_left >= clip_right || clip_top >= clip_bottom {
+            return;
+        }
+        let foreground = 0xff00_0000 | color.pixel();
+        let mut pen_x = f64::from(origin_x);
+        let mut previous = None;
+        for character in text.chars() {
+            if let Some(previous) = previous {
+                pen_x += f64::from(
+                    self.font
+                        .horizontal_kern(previous, character, em_f32)
+                        .unwrap_or(0.0),
+                );
+            }
+            self.ensure_glyph(character, em);
+            let glyphs = self.glyphs.borrow();
+            let Some(glyph) = glyphs.get(&GlyphKey {
+                character,
+                pixels: em,
+            }) else {
+                continue;
+            };
+            let metrics = glyph.metrics;
+            let glyph_left = (pen_x.round() as i32).saturating_add(metrics.xmin);
+            let glyph_top = (baseline.round() as i32)
+                .saturating_sub(i32::try_from(metrics.height).unwrap_or(i32::MAX))
+                .saturating_sub(metrics.ymin);
+            for row in 0..metrics.height {
+                let y = glyph_top.saturating_add(i32::try_from(row).unwrap_or(i32::MAX));
+                if y < clip_top || y >= clip_bottom {
+                    continue;
+                }
+                let row_offset = usize::try_from(y)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(stride);
+                let bitmap_row = row * metrics.width;
+                for column in 0..metrics.width {
+                    let x = glyph_left.saturating_add(i32::try_from(column).unwrap_or(i32::MAX));
+                    if x < clip_left || x >= clip_right {
+                        continue;
+                    }
+                    let coverage = glyph.bitmap[bitmap_row + column];
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let index = row_offset.saturating_add(usize::try_from(x).unwrap_or(usize::MAX));
+                    if let Some(pixel) = pixels.get_mut(index) {
+                        *pixel = blend_argb(*pixel, foreground, coverage);
+                    }
+                }
+            }
+            pen_x += f64::from(metrics.advance_width);
+            previous = Some(character);
+            if pen_x.round() as i32 >= clip_right {
+                break;
+            }
+        }
+    }
+
+    fn ensure_glyph(&self, character: char, pixels: u16) {
         let key = GlyphKey { character, pixels };
-        if let Some(glyph) = self.glyphs.borrow().get(&key) {
-            return glyph.clone();
+        if self.glyphs.borrow().contains_key(&key) {
+            return;
         }
         let (metrics, bitmap) = self.font.rasterize(character, f32::from(pixels));
         let mut runs = Vec::new();
@@ -206,14 +324,79 @@ impl TextRenderer {
                 });
             }
         }
-        let glyph = GlyphRaster { metrics, runs };
+        let glyph = GlyphRaster {
+            metrics,
+            bitmap: bitmap.into_boxed_slice(),
+            runs,
+        };
         let mut glyphs = self.glyphs.borrow_mut();
         if glyphs.len() >= MAX_CACHED_GLYPHS {
             glyphs.clear();
         }
-        glyphs.insert(key, glyph.clone());
-        glyph
+        glyphs.insert(key, glyph);
     }
+}
+
+fn try_load_direct_font(requested: &str) -> Option<Font> {
+    let candidates: &[&str] = if requested.eq_ignore_ascii_case("dejavu sans")
+        || requested.eq_ignore_ascii_case("fixed")
+        || requested.eq_ignore_ascii_case("sans")
+        || requested.eq_ignore_ascii_case("sans-serif")
+    {
+        &[
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
+    } else if requested.eq_ignore_ascii_case("liberation sans") {
+        &[
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        ]
+    } else if requested.eq_ignore_ascii_case("noto sans") {
+        &[
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        ]
+    } else {
+        return None;
+    };
+    for path in candidates.iter().map(Path::new) {
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FONT_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn blend_argb(background: u32, foreground: u32, coverage: u8) -> u32 {
+    if coverage == u8::MAX {
+        return foreground;
+    }
+    let alpha = u32::from(coverage);
+    let inverse = 255_u32.saturating_sub(alpha);
+    let channel = |shift: u32| -> u32 {
+        (((foreground >> shift) & 0xff_u32) * alpha + ((background >> shift) & 0xff_u32) * inverse)
+            / 255_u32
+    };
+    0xff00_0000 | (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn configured_family(configured: &str) -> Option<&str> {
@@ -289,5 +472,51 @@ mod tests {
             intersect(Geometry::new(10, 10, 2, 2), Geometry::new(0, 0, 4, 4)),
             None
         );
+    }
+
+    #[test]
+    fn draw_argb8888_clips_blends_and_caches_glyphs() {
+        let Ok(renderer) = TextRenderer::load("DejaVu Sans") else {
+            return;
+        };
+        let background = 0xff10_2030_u32;
+        let width = 80_usize;
+        let height = 24_usize;
+        let mut pixels = vec![background; width * height];
+        let clip = Geometry::new(8, 2, 32, 20);
+        renderer.draw_argb8888(
+            &mut pixels,
+            width,
+            height,
+            10,
+            clip,
+            "Nobox Title",
+            RgbColor::new(0xff, 0xff, 0xff),
+            12,
+        );
+        let mut drew_inside = false;
+        for y in 0..height {
+            for x in 0..width {
+                let inside = (8..40).contains(&x) && (2..22).contains(&y);
+                if pixels[y * width + x] != background {
+                    assert!(inside, "pixel ({x}, {y}) modified outside clip rectangle");
+                    drew_inside = true;
+                }
+            }
+        }
+        assert!(drew_inside, "expected text pixels inside clip rectangle");
+        let cached_after_first = renderer.glyphs.borrow().len();
+        assert!(cached_after_first > 0);
+        renderer.draw_argb8888(
+            &mut pixels,
+            width,
+            height,
+            10,
+            clip,
+            "Nobox Title",
+            RgbColor::new(0xff, 0xff, 0xff),
+            12,
+        );
+        assert_eq!(renderer.glyphs.borrow().len(), cached_after_first);
     }
 }

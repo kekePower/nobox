@@ -1025,6 +1025,7 @@ impl Compositor {
             foreign_toplevel: None,
             last_ping: std::time::Instant::now(),
             pending_ping: None,
+            decoration_cache: std::cell::RefCell::new(None),
         });
         if self.clients.showing_desktop()
             && !self.show_desktop_strict

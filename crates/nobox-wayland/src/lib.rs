@@ -21,6 +21,7 @@ pub use direct_runtime::{DirectOptions, DirectRunReport, run_direct_with_session
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env,
     ffi::OsString,
@@ -36,8 +37,9 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -61,16 +63,17 @@ use nobox_config::{
     ApplicationKind, ApplicationLayer, ApplicationMatcher, ApplicationWorkspace, AxisPosition,
     Config, EdgeDirection, KeyChord, KeyboardConfig, KeyboardModifier, LayerTarget,
     MAX_COMMAND_MENU_BYTES, MarginConfig, MaximizeDirection, MenuDefinition, MenuSource,
-    MouseContext, MouseTrigger, OutputTarget, PositiveRelativeAmount, ResizeEdge, ScreenshotTarget,
-    SizeBasis, TitleAlignment, WindowDirection, WorkspacePlacement, mouse_context_chain,
+    MouseContext, MouseTrigger, OutputTarget, PositiveRelativeAmount, ResizeEdge, RgbColor,
+    ScreenshotTarget, SizeBasis, TitleAlignment, WindowDirection, WorkspacePlacement,
+    mouse_context_chain,
 };
 use nobox_core::{
     AxisPlacement, BlockingEdgePolicy, CardinalDirection, Client as PolicyClient,
-    ClientId as PolicyClientId, ClientLayer, ClientPolicy, ClientPresentation, ClientRole,
-    ClientSet, DecorationExtents, DecorationOverride, EdgeReservation, EdgeReservations, Geometry,
-    Gravity, Output as PolicyOutput, OutputId, OutputSet, ResizeDeltas, ResizeEdges, Size,
-    SizeHints, SpatialDirection, TransientTarget, WorkspaceAssignment, WorkspaceCorner,
-    WorkspaceDirection, WorkspaceId, WorkspaceLayout, WorkspaceOrientation,
+    ClientDecorations, ClientId as PolicyClientId, ClientLayer, ClientPolicy, ClientPresentation,
+    ClientRole, ClientSet, DecorationExtents, DecorationOverride, EdgeReservation,
+    EdgeReservations, Geometry, Gravity, Output as PolicyOutput, OutputId, OutputSet, ResizeDeltas,
+    ResizeEdges, Size, SizeHints, SpatialDirection, TransientTarget, WorkspaceAssignment,
+    WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout, WorkspaceOrientation,
     agent::{
         AgentState, AgentVisibility as AgentClientVisibility, ClientDetails as AgentClientDetails,
         Grant as AgentGrant, SessionStatus as AgentSessionStatus,
@@ -3164,7 +3167,64 @@ fn configure_launch_environment(
     }
 }
 
+struct ChildReaper {
+    sender: Option<Sender<Child>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ChildReaper {
+    const fn new() -> Self {
+        Self {
+            sender: None,
+            thread: None,
+        }
+    }
+
+    fn track(&mut self, child: Child) {
+        if self.sender.is_none() {
+            let (sender, receiver) = mpsc::channel::<Child>();
+            if let Ok(thread) = thread::Builder::new()
+                .name("nobox-wayland-reaper".to_owned())
+                .spawn(move || {
+                    let mut children = Vec::<Child>::new();
+                    loop {
+                        if children.is_empty() {
+                            match receiver.recv() {
+                                Ok(child) => children.push(child),
+                                Err(_) => break,
+                            }
+                        } else {
+                            match receiver.recv_timeout(Duration::from_millis(100)) {
+                                Ok(child) => children.push(child),
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+                    }
+                })
+            {
+                self.sender = Some(sender);
+                self.thread = Some(thread);
+            }
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(child);
+        }
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn spawn_shell_command(
+    reaper: &mut ChildReaper,
     command: &str,
     wayland_display: &OsString,
     xwayland_display: Option<&str>,
@@ -3190,22 +3250,17 @@ fn spawn_shell_command(
         agent_socket,
     );
     match process.spawn() {
-        Ok(mut child) => {
+        Ok(child) => {
             let pid = child.id();
             info!(pid, "started Wayland binding command");
-            let _ = thread::Builder::new()
-                .name(format!("nobox-wayland-child-{pid}"))
-                .spawn(move || {
-                    if let Err(error) = child.wait() {
-                        warn!(%error, pid, "could not reap Wayland binding command");
-                    }
-                });
+            reaper.track(child);
         }
         Err(error) => warn!(%error, "could not start Wayland binding command"),
     }
 }
 
 fn spawn_desktop_application(
+    reaper: &mut ChildReaper,
     application: DesktopApplication,
     wayland_display: &OsString,
     xwayland_display: Option<&str>,
@@ -3244,17 +3299,14 @@ fn spawn_desktop_application(
         activation_token,
         agent_socket,
     );
-    let mut child = process.spawn()?;
+    let child = process.spawn()?;
     let pid = child.id();
     info!(
         pid,
         desktop_id = application.desktop_id,
         "launched Wayland desktop application"
     );
-    let name = format!("wayland-launch-{pid}");
-    let _ = thread::Builder::new().name(name).spawn(move || {
-        let _ = child.wait();
-    });
+    reaper.track(child);
     Ok(pid)
 }
 
@@ -4085,8 +4137,9 @@ render_elements! {
 }
 
 render_elements! {
-    SceneRenderElement<R> where R: ImportAll;
+    SceneRenderElement<R> where R: ImportAll + ImportMem;
     Surface=WaylandSurfaceRenderElement<R>,
+    Memory=MemoryRenderBufferRenderElement<R>,
     Solid=SolidColorRenderElement,
 }
 
@@ -4186,7 +4239,9 @@ struct Compositor {
     config: Config,
     wayland_display: OsString,
     text_renderer: Option<TextRenderer>,
-    application_catalog: ApplicationCatalog,
+    font_generation: u64,
+    application_catalog: RefCell<Option<ApplicationCatalog>>,
+    child_reaper: ChildReaper,
     clients: ClientSet,
     agent_state: AgentState,
     agent_scopes: BTreeMap<AgentSessionId, ApplicationMatcher>,
@@ -4336,7 +4391,6 @@ impl Compositor {
         let idle_notifier_global =
             display.create_global::<Self, ExtIdleNotifierV1, _>(IDLE_NOTIFY_VERSION, ());
         let text_renderer = load_text_renderer(&config.theme.font);
-        let application_catalog = ApplicationCatalog::discover();
         let agent_keyboard =
             AgentKeyboard::compile_default().expect("the built-in keyboard configuration is valid");
         Self {
@@ -4442,7 +4496,9 @@ impl Compositor {
             config,
             wayland_display,
             text_renderer,
-            application_catalog,
+            font_generation: 0,
+            application_catalog: RefCell::new(None),
+            child_reaper: ChildReaper::new(),
             clients,
             agent_state: AgentState::new(),
             agent_scopes: BTreeMap::new(),
@@ -4991,13 +5047,14 @@ impl Compositor {
         }
         if config.theme.font != self.config.theme.font {
             self.text_renderer = load_text_renderer(&config.theme.font);
+            self.font_generation = self.font_generation.wrapping_add(1);
         }
         self.clients
             .set_workspace_count(u32::try_from(config.workspaces.names.len()).unwrap_or(1));
         self.clients
             .set_workspace_layout(configured_workspace_layout(&config));
         self.config = config;
-        self.application_catalog = ApplicationCatalog::discover();
+        *self.application_catalog.borrow_mut() = None;
         self.key_chain = None;
         self.focus_cycle = None;
         self.menu_session = None;
@@ -11763,7 +11820,9 @@ impl Compositor {
         desktop_entry: &str,
         uris: &[String],
     ) -> AgentOutcome {
-        let Some(application) = self.application_catalog.find(desktop_entry).cloned() else {
+        let Some(application) =
+            self.with_application_catalog(|catalog| catalog.find(desktop_entry).cloned())
+        else {
             return AgentOutcome::Error {
                 error: AgentError::new(AgentErrorCode::NoSuchTarget, "no such desktop entry"),
             };
@@ -11802,12 +11861,15 @@ impl Compositor {
                 ),
             };
         };
+        let xwayland_display = self.ready_xwayland_display().map(str::to_owned);
+        let agent_socket = self.agent_socket().map(str::to_owned);
         if let Err(error) = spawn_desktop_application(
+            &mut self.child_reaper,
             application,
             &self.wayland_display,
-            self.ready_xwayland_display(),
+            xwayland_display.as_deref(),
             Some(&token),
-            self.agent_socket(),
+            agent_socket.as_deref(),
         ) {
             let _ = self.consume_trusted_activation_token(&token);
             warn!(session = %session, %error, "Wayland agent launch failed");
@@ -12555,58 +12617,66 @@ impl Compositor {
         usize::try_from(self.config.menu.max_rows.min(fitting)).unwrap_or(usize::MAX)
     }
 
+    fn with_application_catalog<T>(&self, f: impl FnOnce(&ApplicationCatalog) -> T) -> T {
+        let mut catalog = self.application_catalog.borrow_mut();
+        let catalog = catalog.get_or_insert_with(ApplicationCatalog::discover);
+        f(catalog)
+    }
+
     fn resolve_application_menu_entries(
         &self,
         definition: &MenuDefinition,
     ) -> Vec<RuntimeMenuEntry> {
         const MAX_DYNAMIC_ENTRIES: usize = 1_024;
-        let mut entries = Vec::with_capacity(self.application_catalog.groups().len());
-        let mut remaining = MAX_DYNAMIC_ENTRIES;
-        for (index, group) in self.application_catalog.groups().iter().enumerate() {
-            if remaining <= 1 {
-                break;
+        self.with_application_catalog(|catalog| {
+            let mut entries = Vec::with_capacity(catalog.groups().len());
+            let mut remaining = MAX_DYNAMIC_ENTRIES;
+            for (index, group) in catalog.groups().iter().enumerate() {
+                if remaining <= 1 {
+                    break;
+                }
+                let application_count = group.applications.len().min(remaining - 1);
+                if application_count == 0 {
+                    continue;
+                }
+                let title = group.category.title();
+                let category = RuntimeMenu {
+                    title: title.to_owned(),
+                    entries: group.applications[..application_count]
+                        .iter()
+                        .cloned()
+                        .map(|application| {
+                            let label = application.name.clone();
+                            action_entry(
+                                &label,
+                                RuntimeMenuAction::LaunchApplication(application),
+                                None,
+                            )
+                        })
+                        .collect(),
+                };
+                entries.push(submenu_entry(
+                    title,
+                    RuntimeSubmenu::Inline(Box::new(category)),
+                ));
+                remaining = remaining.saturating_sub(application_count.saturating_add(1));
+                let _ = index;
             }
-            let application_count = group.applications.len().min(remaining - 1);
-            if application_count == 0 {
-                continue;
+            if entries.is_empty() {
+                entries.push(action_entry(
+                    "No applications found",
+                    RuntimeMenuAction::Dismiss,
+                    None,
+                ));
             }
-            let title = group.category.title();
-            let category = RuntimeMenu {
-                title: title.to_owned(),
-                entries: group.applications[..application_count]
-                    .iter()
-                    .cloned()
-                    .map(|application| {
-                        let label = application.name.clone();
-                        action_entry(
-                            &label,
-                            RuntimeMenuAction::LaunchApplication(application),
-                            None,
-                        )
-                    })
-                    .collect(),
-            };
-            entries.push(submenu_entry(
-                title,
-                RuntimeSubmenu::Inline(Box::new(category)),
-            ));
-            remaining = remaining.saturating_sub(application_count.saturating_add(1));
-            let _ = index;
-        }
-        if entries.is_empty() {
-            entries.push(action_entry(
-                "No applications found",
-                RuntimeMenuAction::Dismiss,
-                None,
-            ));
-        }
-        debug!(
-            menu = definition.id,
-            applications = self.application_catalog.application_count(),
-            skipped = self.application_catalog.skipped_files(),
-            "discovered Wayland application menu"
-        );
-        entries
+            debug!(
+                menu = definition.id,
+                applications = catalog.application_count(),
+                skipped = catalog.skipped_files(),
+                "discovered Wayland application menu"
+            );
+            entries
+        })
     }
 
     fn resolve_client_menu_entries(&self, target: PolicyClientId) -> Option<Vec<RuntimeMenuEntry>> {
@@ -12928,12 +12998,15 @@ impl Compositor {
 
     fn launch_shell_command(&mut self, command: String, activation: bool) {
         let token = activation.then(|| self.launch_activation_token()).flatten();
+        let xwayland_display = self.ready_xwayland_display().map(str::to_owned);
+        let agent_socket = self.agent_socket().map(str::to_owned);
         spawn_shell_command(
+            &mut self.child_reaper,
             &command,
             &self.wayland_display,
-            self.ready_xwayland_display(),
+            xwayland_display.as_deref(),
             token.as_deref(),
-            self.agent_socket(),
+            agent_socket.as_deref(),
         );
     }
 
@@ -12942,12 +13015,15 @@ impl Compositor {
             .startup_notify
             .then(|| self.launch_activation_token())
             .flatten();
+        let xwayland_display = self.ready_xwayland_display().map(str::to_owned);
+        let agent_socket = self.agent_socket().map(str::to_owned);
         if let Err(error) = spawn_desktop_application(
+            &mut self.child_reaper,
             application,
             &self.wayland_display,
-            self.ready_xwayland_display(),
+            xwayland_display.as_deref(),
             token.as_deref(),
-            self.agent_socket(),
+            agent_socket.as_deref(),
         ) {
             if let Some(token) = token {
                 let _ = self.consume_trusted_activation_token(&token);
@@ -12962,8 +13038,8 @@ impl Compositor {
         output: &Output,
     ) -> Vec<SceneRenderElement<R>>
     where
-        R: smithay::backend::renderer::Renderer + ImportAll,
-        R::TextureId: Clone + 'static,
+        R: smithay::backend::renderer::Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
     {
         let Some(output_geometry) = self.space.output_geometry(output) else {
             return Vec::new();
@@ -13017,16 +13093,12 @@ impl Compositor {
                 .iter()
                 .find(|managed| managed.window == *window)
             {
-                elements.extend(
-                    self.client_decoration_elements(Some(managed.id))
-                        .into_iter()
-                        .map(|element| {
-                            SceneRenderElement::from(solid_for_output(
-                                element,
-                                output_geometry.loc,
-                                output_scale,
-                            ))
-                        }),
+                self.append_cached_decoration_scene_elements(
+                    renderer,
+                    managed,
+                    output_geometry.loc,
+                    output_scale,
+                    &mut elements,
                 );
             }
         }
@@ -13047,6 +13119,169 @@ impl Compositor {
             }
         }
         elements
+    }
+
+    fn append_cached_decoration_scene_elements<R>(
+        &self,
+        renderer: &mut R,
+        managed: &ManagedWindow,
+        output_origin: Point<i32, Logical>,
+        output_scale: f64,
+        elements: &mut Vec<SceneRenderElement<R>>,
+    ) where
+        R: smithay::backend::renderer::Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some(client) = self.clients.get(managed.id).copied() else {
+            return;
+        };
+        if !self.clients.is_visible(managed.id)
+            || client.iconic
+            || !client.policy.decorations.is_present()
+            || client.fullscreen.is_some()
+        {
+            return;
+        }
+        let extents = self.client_decoration_extents(client);
+        let border_width = extents.left;
+        let titlebar_height = extents.top.saturating_sub(extents.left);
+        let focused = self.clients.focused() == Some(managed.id);
+        let border_rgb = if client.presentation.urgent {
+            self.config.theme.urgent_border
+        } else if focused {
+            self.config.theme.active_border
+        } else {
+            self.config.theme.inactive_border
+        };
+        let title_rgb = if client.presentation.urgent {
+            self.config.theme.urgent_titlebar
+        } else if focused {
+            self.config.theme.active_titlebar
+        } else {
+            self.config.theme.inactive_titlebar
+        };
+        let buffer_scale =
+            decoration_buffer_scale(output_scale, client.geometry.width, titlebar_height);
+        let key = DecorationCacheKey {
+            width: client.geometry.width,
+            height: client.geometry.height,
+            border_width,
+            titlebar_height,
+            border_color: border_rgb,
+            titlebar_color: title_rgb,
+            title_text_color: self.config.theme.title_text,
+            minimize_color: self.config.theme.minimize_button,
+            maximize_color: self.config.theme.maximize_button,
+            close_color: self.config.theme.close_button,
+            glyph_color: self.config.theme.button_glyph,
+            title_padding: self.config.theme.title_padding,
+            title_alignment: self.config.theme.title_alignment,
+            decorations: client.policy.decorations,
+            title: managed.title.clone(),
+            buffer_scale,
+            has_font: self.text_renderer.is_some(),
+            font_generation: self.font_generation,
+        };
+
+        let width_i32 = i32::try_from(client.geometry.width).unwrap_or(i32::MAX);
+        let height_i32 = i32::try_from(client.geometry.height).unwrap_or(i32::MAX);
+        let border_i32 = i32::try_from(border_width).unwrap_or(i32::MAX);
+        let titlebar_i32 = i32::try_from(titlebar_height).unwrap_or(i32::MAX);
+        let outer_size = (
+            width_i32.saturating_add(border_i32.saturating_mul(2)),
+            height_i32
+                .saturating_add(titlebar_i32)
+                .saturating_add(border_i32.saturating_mul(2)),
+        );
+        let border_color = color(border_rgb);
+
+        let mut cache_slot = managed.decoration_cache.borrow_mut();
+        let needs_rebuild = cache_slot.as_ref().is_none_or(|cached| cached.key != key);
+        if needs_rebuild {
+            let titlebar_buffer = if titlebar_height > 0 && client.geometry.width > 0 {
+                rasterize_titlebar_buffer(
+                    client,
+                    &managed.title,
+                    &self.config,
+                    self.text_renderer.as_ref(),
+                    title_rgb,
+                    titlebar_height,
+                    buffer_scale,
+                )
+            } else {
+                None
+            };
+            if let Some(existing) = cache_slot.as_mut() {
+                existing.border_buffer.update(outer_size, border_color);
+                existing.titlebar_buffer = titlebar_buffer;
+                existing.key = key;
+            } else {
+                *cache_slot = Some(CachedWindowDecoration {
+                    key,
+                    border_buffer: SolidColorBuffer::new(outer_size, border_color),
+                    titlebar_buffer,
+                });
+            }
+        }
+
+        let Some(cached) = cache_slot.as_ref() else {
+            return;
+        };
+        if let Some(titlebar_buffer) = &cached.titlebar_buffer {
+            let titlebar_loc = Point::<i32, Logical>::from((
+                client.geometry.x,
+                client.geometry.y.saturating_sub(titlebar_i32),
+            )) - output_origin;
+            let physical_loc = titlebar_loc
+                .to_physical_precise_round::<_, i32>(output_scale)
+                .to_f64();
+            match MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                physical_loc,
+                titlebar_buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                Ok(element) => elements.push(SceneRenderElement::from(element)),
+                Err(error) => {
+                    warn!(%error, "could not upload cached titlebar buffer; using solid fallback");
+                    drop(cache_slot);
+                    elements.extend(
+                        self.client_decoration_elements(Some(managed.id))
+                            .into_iter()
+                            .map(|element| {
+                                SceneRenderElement::from(solid_for_output(
+                                    element,
+                                    output_origin,
+                                    output_scale,
+                                ))
+                            }),
+                    );
+                    return;
+                }
+            }
+        }
+        let border_element = SolidColorRenderElement::from_buffer(
+            &cached.border_buffer,
+            (
+                client.geometry.x.saturating_sub(border_i32),
+                client
+                    .geometry
+                    .y
+                    .saturating_sub(titlebar_i32)
+                    .saturating_sub(border_i32),
+            ),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        );
+        elements.push(SceneRenderElement::from(solid_for_output(
+            border_element,
+            output_origin,
+            output_scale,
+        )));
     }
 
     fn client_decoration_elements(
@@ -14312,6 +14547,197 @@ impl KeyboardTarget<Compositor> for KeyboardFocusTarget {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DecorationCacheKey {
+    width: u32,
+    height: u32,
+    border_width: u32,
+    titlebar_height: u32,
+    border_color: RgbColor,
+    titlebar_color: RgbColor,
+    title_text_color: RgbColor,
+    minimize_color: RgbColor,
+    maximize_color: RgbColor,
+    close_color: RgbColor,
+    glyph_color: RgbColor,
+    title_padding: u32,
+    title_alignment: TitleAlignment,
+    decorations: ClientDecorations,
+    title: String,
+    buffer_scale: i32,
+    has_font: bool,
+    font_generation: u64,
+}
+
+struct CachedWindowDecoration {
+    key: DecorationCacheKey,
+    border_buffer: SolidColorBuffer,
+    titlebar_buffer: Option<MemoryRenderBuffer>,
+}
+
+fn decoration_buffer_scale(output_scale: f64, width: u32, titlebar_height: u32) -> i32 {
+    let desired = (output_scale.ceil().clamp(1.0, 4.0)) as i32;
+    let desired_u32 = u32::try_from(desired).unwrap_or(1);
+    if width.saturating_mul(desired_u32) <= 16_384
+        && titlebar_height.saturating_mul(desired_u32) <= 1_024
+    {
+        desired
+    } else {
+        1
+    }
+}
+
+fn fill_argb_rect(
+    pixels: &mut [u32],
+    stride: usize,
+    surface_height: usize,
+    rect: Geometry,
+    color: RgbColor,
+) {
+    let left = rect.x.max(0);
+    let top = rect.y.max(0);
+    let right = i64::from(rect.x)
+        .saturating_add(i64::from(rect.width))
+        .min(i64::try_from(stride).unwrap_or(i64::MAX)) as i32;
+    let bottom = i64::from(rect.y)
+        .saturating_add(i64::from(rect.height))
+        .min(i64::try_from(surface_height).unwrap_or(i64::MAX)) as i32;
+    if left >= right || top >= bottom {
+        return;
+    }
+    let pixel = 0xff00_0000 | color.pixel();
+    let left = usize::try_from(left).unwrap_or(0);
+    let right = usize::try_from(right).unwrap_or(0);
+    for row in usize::try_from(top).unwrap_or(0)..usize::try_from(bottom).unwrap_or(0) {
+        let start = row.saturating_mul(stride).saturating_add(left);
+        let end = row.saturating_mul(stride).saturating_add(right);
+        if let Some(slice) = pixels.get_mut(start..end) {
+            slice.fill(pixel);
+        }
+    }
+}
+
+fn scale_local_rect(rect: Geometry, origin_x: i32, origin_y: i32, scale: i32) -> Geometry {
+    let scale_u32 = u32::try_from(scale.max(1)).unwrap_or(1);
+    Geometry::new(
+        rect.x.saturating_sub(origin_x).saturating_mul(scale),
+        rect.y.saturating_sub(origin_y).saturating_mul(scale),
+        rect.width.saturating_mul(scale_u32),
+        rect.height.saturating_mul(scale_u32),
+    )
+}
+
+fn rasterize_titlebar_buffer(
+    client: PolicyClient,
+    title: &str,
+    config: &Config,
+    text_renderer: Option<&TextRenderer>,
+    title_rgb: RgbColor,
+    titlebar_height: u32,
+    buffer_scale: i32,
+) -> Option<MemoryRenderBuffer> {
+    let scale_u32 = u32::try_from(buffer_scale.max(1)).unwrap_or(1);
+    let buf_w = client.geometry.width.checked_mul(scale_u32)?;
+    let buf_h = titlebar_height.checked_mul(scale_u32)?;
+    if buf_w == 0 || buf_h == 0 || buf_w > 16_384 || buf_h > 1_024 {
+        return None;
+    }
+    let width_usize = usize::try_from(buf_w).ok()?;
+    let height_usize = usize::try_from(buf_h).ok()?;
+    let pixel_count = width_usize.checked_mul(height_usize)?;
+    let mut pixels = vec![0xff00_0000 | title_rgb.pixel(); pixel_count];
+
+    let titlebar_x = client.geometry.x;
+    let titlebar_y = client
+        .geometry
+        .y
+        .saturating_sub(i32::try_from(titlebar_height).unwrap_or(i32::MAX));
+    let buttons = frame_button_geometries(client, config);
+    for (button, geometry) in &buttons {
+        let button_rgb = match button {
+            FrameButton::Minimize => config.theme.minimize_button,
+            FrameButton::Maximize => config.theme.maximize_button,
+            FrameButton::Close => config.theme.close_button,
+        };
+        let scaled = scale_local_rect(*geometry, titlebar_x, titlebar_y, buffer_scale);
+        fill_argb_rect(&mut pixels, width_usize, height_usize, scaled, button_rgb);
+        for glyph in frame_button_glyph(*button, *geometry) {
+            let scaled_glyph = scale_local_rect(glyph, titlebar_x, titlebar_y, buffer_scale);
+            fill_argb_rect(
+                &mut pixels,
+                width_usize,
+                height_usize,
+                scaled_glyph,
+                config.theme.button_glyph,
+            );
+        }
+    }
+
+    let titlebar_logical = Geometry::new(
+        titlebar_x,
+        titlebar_y,
+        client.geometry.width,
+        titlebar_height,
+    );
+    let padding = config.theme.title_padding.min(titlebar_logical.width);
+    let button_space = buttons
+        .iter()
+        .map(|(_, geometry)| geometry.x)
+        .min()
+        .map_or(0, |button_x| {
+            let right = i64::from(titlebar_logical.x) + i64::from(titlebar_logical.width);
+            u32::try_from(right.saturating_sub(i64::from(button_x))).unwrap_or(u32::MAX)
+        });
+    if let (Some(renderer), Some(clip_logical)) = (
+        text_renderer,
+        horizontal_inset(
+            titlebar_logical,
+            padding,
+            padding.saturating_add(button_space),
+        ),
+    ) {
+        let em = u16::try_from(
+            titlebar_height
+                .saturating_mul(3)
+                .saturating_div(5)
+                .clamp(8, 24)
+                .saturating_mul(scale_u32),
+        )
+        .unwrap_or(12);
+        let clip_scaled = scale_local_rect(clip_logical, titlebar_x, titlebar_y, buffer_scale);
+        let origin = text_origin(
+            clip_scaled,
+            renderer.measure(title, em),
+            config.theme.title_alignment,
+        );
+        renderer.draw_argb8888(
+            &mut pixels,
+            width_usize,
+            height_usize,
+            origin,
+            clip_scaled,
+            title,
+            config.theme.title_text,
+            em,
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(pixel_count.saturating_mul(4));
+    for pixel in pixels {
+        bytes.extend_from_slice(&pixel.to_ne_bytes());
+    }
+    let buf_w_i32 = i32::try_from(buf_w).ok()?;
+    let buf_h_i32 = i32::try_from(buf_h).ok()?;
+    Some(MemoryRenderBuffer::from_slice(
+        &bytes,
+        Fourcc::Argb8888,
+        (buf_w_i32, buf_h_i32),
+        buffer_scale,
+        Transform::Normal,
+        Some(vec![Rectangle::from_size((buf_w_i32, buf_h_i32).into())]),
+    ))
+}
+
 struct ManagedWindow {
     id: PolicyClientId,
     window: Window,
@@ -14321,6 +14747,7 @@ struct ManagedWindow {
     foreign_toplevel: Option<ForeignToplevelHandle>,
     last_ping: Instant,
     pending_ping: Option<(Serial, Instant)>,
+    decoration_cache: RefCell<Option<CachedWindowDecoration>>,
 }
 
 struct FocusCycle {
@@ -14551,6 +14978,7 @@ impl XdgShellHandler for Compositor {
             foreign_toplevel: None,
             last_ping: Instant::now(),
             pending_ping: None,
+            decoration_cache: RefCell::new(None),
         });
     }
 
@@ -18660,5 +19088,47 @@ mod tests {
         release_reservation(&counter);
         assert!(reserve_bounded(&counter, 2));
         assert_eq!(counter.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn decoration_titlebar_buffer_scales_and_guards_bounds() {
+        assert_eq!(decoration_buffer_scale(1.0, 800, 24), 1);
+        assert_eq!(decoration_buffer_scale(1.5, 800, 24), 2);
+        assert_eq!(decoration_buffer_scale(2.0, 10_000, 24), 1);
+        let config = Config::default();
+        let text = TextRenderer::load(&config.theme.font).ok();
+        let client = decorated_client();
+        assert!(
+            rasterize_titlebar_buffer(
+                client,
+                "Nobox",
+                &config,
+                text.as_ref(),
+                config.theme.active_titlebar,
+                0,
+                1,
+            )
+            .is_none()
+        );
+        let mut buffer = rasterize_titlebar_buffer(
+            client,
+            "Nobox",
+            &config,
+            text.as_ref(),
+            config.theme.active_titlebar,
+            24,
+            2,
+        )
+        .expect("titlebar rasterization should succeed for normal window");
+        let expected_bytes = usize::try_from(client.geometry.width * 2 * 48 * 4).unwrap();
+        let mut saw_bytes = 0usize;
+        buffer
+            .render()
+            .draw(|slice| {
+                saw_bytes = slice.len();
+                Ok::<_, ()>(Vec::new())
+            })
+            .expect("buffer draw should succeed");
+        assert_eq!(saw_bytes, expected_bytes);
     }
 }
