@@ -3,11 +3,126 @@
 mod wayland;
 mod x11;
 
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use nobox_config::{Config, config_path};
+use nobox_desktop::{ApplicationCatalog, DesktopApplication};
+
+pub(crate) fn load_launchers(config: &Config) -> Vec<DesktopApplication> {
+    if config.panel.launchers.is_empty() {
+        return Vec::new();
+    }
+    let catalog = ApplicationCatalog::discover();
+    config
+        .panel
+        .launchers
+        .iter()
+        .filter_map(|desktop_id| catalog.find(desktop_id).cloned())
+        .collect()
+}
+
+pub(crate) struct ChildReaper {
+    sender: Option<Sender<Child>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Default for ChildReaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChildReaper {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sender: None,
+            thread: None,
+        }
+    }
+
+    pub(crate) fn launch(&mut self, application: &DesktopApplication) {
+        let Some((program, arguments)) = application.command.argv().split_first() else {
+            return;
+        };
+        let mut process = if application.command.requires_terminal() {
+            let terminal = env::var_os("TERMINAL")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "xterm".into());
+            let mut process = Command::new(terminal);
+            process.arg("-e").arg(program).args(arguments);
+            process
+        } else {
+            let mut process = Command::new(program);
+            process.args(arguments);
+            process
+        };
+        if let Some(directory) = application.command.working_directory() {
+            process.current_dir(directory);
+        }
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match process.spawn() {
+            Ok(child) => self.track(child),
+            Err(error) => eprintln!(
+                "nobox-panel: could not launch {}: {error}",
+                application.desktop_id
+            ),
+        }
+    }
+
+    fn track(&mut self, child: Child) {
+        if self.sender.is_none() {
+            let (sender, receiver) = mpsc::channel::<Child>();
+            if let Ok(thread) = thread::Builder::new()
+                .name("nobox-panel-reaper".to_owned())
+                .spawn(move || {
+                    let mut children = Vec::<Child>::new();
+                    loop {
+                        if children.is_empty() {
+                            match receiver.recv() {
+                                Ok(child) => children.push(child),
+                                Err(_) => break,
+                            }
+                        } else {
+                            match receiver.recv_timeout(Duration::from_millis(100)) {
+                                Ok(child) => children.push(child),
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+                    }
+                })
+            {
+                self.sender = Some(sender);
+                self.thread = Some(thread);
+            }
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(child);
+        }
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(version, about)]

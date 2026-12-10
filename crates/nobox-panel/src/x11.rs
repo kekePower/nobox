@@ -2,16 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     io::{self, Write as _},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use nobox_config::{Config, PanelItem, PanelPosition, PanelTaskScope};
-use nobox_desktop::{ApplicationCatalog, DesktopApplication};
+use nobox_desktop::DesktopApplication;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT,
@@ -173,6 +169,8 @@ struct Panel {
     character_width: u16,
     targets: Vec<HitTarget>,
     launchers: Vec<DesktopApplication>,
+    reaper: crate::ChildReaper,
+    clock_slot: Option<(i16, i16)>,
     published_counts: Option<(u32, usize)>,
     published_clock: Option<String>,
 }
@@ -188,13 +186,7 @@ pub(super) fn run(display: Option<&str>, config: Config, ready: bool) -> Result<
 
 impl Panel {
     fn new(display: Option<&str>, config: Config) -> Result<Self> {
-        let catalog = ApplicationCatalog::discover();
-        let launchers = config
-            .panel
-            .launchers
-            .iter()
-            .filter_map(|desktop_id| catalog.find(desktop_id).cloned())
-            .collect();
+        let launchers = crate::load_launchers(&config);
         let (connection, screen_index) = x11rb::connect(display).context("connect to X11")?;
         let screen = connection
             .setup()
@@ -273,6 +265,8 @@ impl Panel {
             character_width,
             targets: Vec::new(),
             launchers,
+            reaper: crate::ChildReaper::new(),
+            clock_slot: None,
             published_counts: None,
             published_clock: None,
         })
@@ -284,27 +278,30 @@ impl Panel {
         updates.root.extend(self.atoms.desktop_properties());
         let mut redraw = true;
         let mut repaint = true;
-        let mut last_redraw = Instant::now();
         loop {
             let mut next = self.connection.poll_for_event()?;
             if next.is_none() && !redraw {
-                let remaining = Duration::from_secs(1).saturating_sub(last_redraw.elapsed());
-                if !remaining.is_zero() {
-                    let timeout = Timespec::try_from(remaining)?;
-                    let mut fds = [PollFd::new(self.connection.stream(), PollFlags::IN)];
-                    match poll(&mut fds, Some(&timeout)) {
-                        Ok(_)
-                            if fds[0]
-                                .revents()
-                                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) =>
-                        {
-                            anyhow::bail!("panel X11 connection closed");
-                        }
-                        Ok(_) | Err(rustix::io::Errno::INTR) => continue,
-                        Err(error) => return Err(error.into()),
+                let timeout = self
+                    .config
+                    .panel
+                    .next_clock_update_delay()
+                    .map(Timespec::try_from)
+                    .transpose()?;
+                let mut fds = [PollFd::new(self.connection.stream(), PollFlags::IN)];
+                match poll(&mut fds, timeout.as_ref()) {
+                    Ok(_)
+                        if fds[0]
+                            .revents()
+                            .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) =>
+                    {
+                        anyhow::bail!("panel X11 connection closed");
                     }
+                    Ok(0) => {
+                        redraw = true;
+                    }
+                    Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
                 }
-                redraw = true;
             }
             while let Some(event) = next {
                 match event {
@@ -357,11 +354,10 @@ impl Panel {
                 repaint |= self.refresh_desktop(&mut desktop, &mut updates)?;
                 redraw |= repaint;
             }
-            if redraw || last_redraw.elapsed() >= Duration::from_secs(1) {
+            if redraw {
                 self.draw(&desktop, repaint)?;
                 redraw = false;
                 repaint = false;
-                last_redraw = Instant::now();
             }
         }
     }
@@ -453,11 +449,34 @@ impl Panel {
     }
 
     fn draw(&mut self, desktop: &Desktop, repaint: bool) -> Result<()> {
-        let clock = self.config.panel.clock_text()?;
-        let clock_changed = self.published_clock.as_ref() != Some(&clock);
+        let show_clock =
+            self.config.panel.show_clock && self.config.panel.items.contains(&PanelItem::Clock);
+        let clock = if show_clock {
+            Some(self.config.panel.clock_text()?)
+        } else {
+            None
+        };
+        let clock_changed = clock.as_ref() != self.published_clock.as_ref();
         if !clock_changed && !repaint {
             return Ok(());
         }
+
+        if !repaint && let Some(clock) = clock {
+            let width = self.text_button_width(&clock, 48, 192);
+            if let Some((clock_x, clock_width)) = self.clock_slot
+                && clock_width == width
+            {
+                self.draw_label(clock_x, clock_width, &clock, ButtonStyle::Normal)?;
+                self.publish_clock(clock)?;
+                self.connection.flush()?;
+                return Ok(());
+            }
+            return self.draw_full(desktop, Some(clock));
+        }
+        self.draw_full(desktop, clock)
+    }
+
+    fn draw_full(&mut self, desktop: &Desktop, clock: Option<String>) -> Result<()> {
         let tasks = desktop.visible_tasks(self.config.panel.task_scope);
 
         self.set_gc_foreground(self.config.panel.background.pixel())?;
@@ -472,8 +491,9 @@ impl Panel {
             }],
         )?;
         self.targets.clear();
+        self.clock_slot = None;
 
-        self.draw_items(desktop, &tasks, &clock)?;
+        self.draw_items(desktop, &tasks, clock.as_deref().unwrap_or(""))?;
 
         let counts = (desktop.count, tasks.len());
         if self.published_counts.is_none_or(|old| old.0 != counts.0) {
@@ -504,17 +524,24 @@ impl Panel {
             )?;
         }
         self.published_counts = Some(counts);
-        if clock_changed {
-            self.connection.change_property8(
-                PropMode::REPLACE,
-                self.window,
-                self.atoms._NOBOX_PANEL_CLOCK,
-                self.atoms.UTF8_STRING,
-                clock.as_bytes(),
-            )?;
-            self.published_clock = Some(clock);
+        if let Some(clock) = clock
+            && self.published_clock.as_ref() != Some(&clock)
+        {
+            self.publish_clock(clock)?;
         }
         self.connection.flush()?;
+        Ok(())
+    }
+
+    fn publish_clock(&mut self, clock: String) -> Result<()> {
+        self.connection.change_property8(
+            PropMode::REPLACE,
+            self.window,
+            self.atoms._NOBOX_PANEL_CLOCK,
+            self.atoms.UTF8_STRING,
+            clock.as_bytes(),
+        )?;
+        self.published_clock = Some(clock);
         Ok(())
     }
 
@@ -656,15 +683,18 @@ impl Panel {
             match item {
                 PanelItem::Launchers => {
                     for index in 0..self.launchers.len() {
-                        let label = self.launchers[index].name.clone();
-                        let width = self.text_button_width(&label, 28, 140);
-                        self.draw_button(
+                        let width = self.text_button_width(&self.launchers[index].name, 28, 140);
+                        self.draw_label(
                             x,
                             width,
-                            &label,
+                            &self.launchers[index].name,
                             ButtonStyle::Normal,
-                            PanelAction::Launcher(index),
                         )?;
+                        self.targets.push(HitTarget {
+                            left: x,
+                            right: x.saturating_add(width),
+                            action: PanelAction::Launcher(index),
+                        });
                         x = x.saturating_add(width);
                         if index + 1 < self.launchers.len() {
                             x = x.saturating_add(spacing);
@@ -741,6 +771,7 @@ impl Panel {
                 PanelItem::Clock => {
                     let width = self.text_button_width(clock, 48, 192);
                     self.draw_label(x, width, clock, ButtonStyle::Normal)?;
+                    self.clock_slot = Some((x, width));
                     x = x.saturating_add(width);
                 }
             }
@@ -861,15 +892,16 @@ impl Panel {
         Ok(())
     }
 
-    fn activate_at(&self, desktop: &Desktop, x: i16, button: u8, timestamp: u32) -> Result<()> {
-        let Some(target) = self
+    fn activate_at(&mut self, desktop: &Desktop, x: i16, button: u8, timestamp: u32) -> Result<()> {
+        let Some(action) = self
             .targets
             .iter()
             .find(|target| x >= target.left && x < target.right)
+            .map(|target| target.action.clone())
         else {
             return Ok(());
         };
-        let (window, atom, data) = match target.action {
+        let (window, atom, data) = match action {
             PanelAction::Workspace(index) if button == 1 => (
                 self.root,
                 self.atoms._NET_CURRENT_DESKTOP,
@@ -881,14 +913,7 @@ impl Panel {
             PanelAction::Task { window, .. } if button == 1 => (
                 window,
                 self.atoms._NET_ACTIVE_WINDOW,
-                [
-                    2,
-                    timestamp,
-                    read_window(&self.connection, self.root, self.atoms._NET_ACTIVE_WINDOW)?
-                        .unwrap_or(0),
-                    0,
-                    0,
-                ],
+                [2, timestamp, desktop.active.unwrap_or(0), 0, 0],
             ),
             PanelAction::Task { window, .. } if button == 3 => (
                 window,
@@ -946,44 +971,11 @@ impl Panel {
         Ok(())
     }
 
-    fn launch(&self, index: usize) {
-        let Some(application) = self.launchers.get(index) else {
+    fn launch(&mut self, index: usize) {
+        let Some(application) = self.launchers.get(index).cloned() else {
             return;
         };
-        let Some((program, arguments)) = application.command.argv().split_first() else {
-            return;
-        };
-        let mut process = if application.command.requires_terminal() {
-            let terminal = env::var_os("TERMINAL")
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "xterm".into());
-            let mut process = Command::new(terminal);
-            process.arg("-e").arg(program).args(arguments);
-            process
-        } else {
-            let mut process = Command::new(program);
-            process.args(arguments);
-            process
-        };
-        if let Some(directory) = application.command.working_directory() {
-            process.current_dir(directory);
-        }
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match process.spawn() {
-            Ok(mut child) => {
-                let name = format!("panel-launch-{}", child.id());
-                let _ = thread::Builder::new().name(name).spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(error) => eprintln!(
-                "nobox-panel: could not launch {}: {error}",
-                application.desktop_id
-            ),
-        }
+        self.reaper.launch(&application);
     }
 }
 

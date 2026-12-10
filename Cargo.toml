@@ -31,7 +31,7 @@ nobox-agent-semantic = { path = "crates/nobox-agent-semantic", version = "0.4.0"
 nobox-agent-wire = { path = "crates/nobox-agent-wire", version = "0.4.0" }
 nobox-common = { path = "crates/nobox-common", version = "0.4.0" }
 nobox-core = { path = "crates/nobox-core", version = "0.4.0" }
-nobox-config = { path = "crates/nobox-config", version = "0.4.0" }
+nobox-config = { path = "crates/nobox-config", version = "0.4.1" }
 nobox-desktop = { path = "crates/nobox-desktop", version = "0.4.0" }
 nobox-runtime = { path = "crates/nobox-runtime", version = "0.4.0" }
 smithay = { version = "=0.7.0", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "backend_winit", "desktop", "renderer_gl", "renderer_multi", "renderer_pixman", "use_system_lib", "wayland_frontend"] }

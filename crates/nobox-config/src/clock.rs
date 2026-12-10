@@ -1,8 +1,8 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Duration};
 
 use jiff::{Timestamp, ZonedDateTime, fmt::strtime, tz::TimeZone};
 
-use crate::{ConfigError, PanelConfig};
+use crate::{ConfigError, PanelConfig, PanelItem};
 
 impl PanelConfig {
     pub(crate) fn validate_clock_format(&self) -> Result<(), ConfigError> {
@@ -14,6 +14,74 @@ impl PanelConfig {
     pub fn clock_text(&self) -> Result<String, ConfigError> {
         format_at(&self.clock_format, &ZonedDateTime::now())
     }
+
+    /// Returns whether the configured clock format displays seconds or
+    /// sub-second fields.
+    #[must_use]
+    pub fn clock_uses_seconds(&self) -> bool {
+        clock_format_uses_seconds(&self.clock_format)
+    }
+
+    /// Returns the delay until the next clock boundary, or `None` when the
+    /// clock is hidden.
+    #[must_use]
+    pub fn next_clock_update_delay(&self) -> Option<Duration> {
+        if !self.show_clock || !self.items.contains(&PanelItem::Clock) {
+            return None;
+        }
+        Some(next_clock_update_delay_at(
+            &self.clock_format,
+            &ZonedDateTime::now(),
+        ))
+    }
+}
+
+fn clock_format_uses_seconds(format: &str) -> bool {
+    let mut rest = format;
+    while let Some((_, directive)) = rest.split_once('%') {
+        rest = directive;
+        if let Some(token) = [
+            ":::z", "::z", ":z", "#z", ".3f", ".6f", ".9f", ".f", "3f", "6f", "9f",
+        ]
+        .into_iter()
+        .find(|token| rest.starts_with(token))
+        {
+            if matches!(token, ".3f" | ".6f" | ".9f" | ".f" | "3f" | "6f" | "9f") {
+                return true;
+            }
+            rest = &rest[token.len()..];
+            continue;
+        }
+        let mut chars = rest.chars();
+        let Some(mut code) = chars.next() else {
+            break;
+        };
+        if matches!(code, '-' | '_' | '0') {
+            let Some(next) = chars.next() else {
+                break;
+            };
+            code = next;
+        }
+        rest = chars.as_str();
+        if matches!(code, 'f' | 's' | 'S' | 'T' | 'c' | 'r' | 'X' | '+') {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_clock_update_delay_at(format: &str, time: &ZonedDateTime) -> Duration {
+    const BOUNDARY_MARGIN_NS: u64 = 5_000_000;
+    let nanos = u64::from(time.subsec_nanosecond().unsigned_abs().min(999_999_999));
+    let remaining_ns = if clock_format_uses_seconds(format) {
+        1_000_000_000_u64.saturating_sub(nanos)
+    } else {
+        let second = u64::try_from(time.second().clamp(0, 59)).unwrap_or(0);
+        (60_u64.saturating_sub(second))
+            .saturating_mul(1_000_000_000)
+            .saturating_sub(nanos)
+    };
+    Duration::from_nanos(remaining_ns.saturating_add(BOUNDARY_MARGIN_NS))
 }
 
 fn fraction_format(nanos: u32) -> &'static str {
@@ -164,5 +232,29 @@ mod tests {
         for bad in ["%", "%Q", "%_A", "%:", "%2f", "%0", "%^B"] {
             assert!(format_at(bad, &time).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn clock_granularity_distinguishes_minute_and_second_formats() {
+        for minute_only in ["%a %H:%M", "%Y-%m-%d %R", "%%S %H:%M %:::z", "%v %x"] {
+            assert!(!clock_format_uses_seconds(minute_only), "{minute_only}");
+        }
+        for with_seconds in [
+            "%H:%M:%S", "%T", "%r", "%X", "%c", "%+", "%s", "%0S", "%.3f",
+        ] {
+            assert!(clock_format_uses_seconds(with_seconds), "{with_seconds}");
+        }
+
+        let time: ZonedDateTime = "2026-10-25T14:30:12.250+01:00[Europe/Oslo]"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            next_clock_update_delay_at("%H:%M:%S", &time),
+            Duration::from_millis(755)
+        );
+        assert_eq!(
+            next_clock_update_delay_at("%a %H:%M", &time),
+            Duration::from_millis(47_755)
+        );
     }
 }

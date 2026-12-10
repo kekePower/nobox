@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-config"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "jiff",
  "nobox-agent-wire",
@@ -1808,7 +1808,7 @@ version = "0.4.0"
 
 [[package]]
 name = "nobox-panel"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",

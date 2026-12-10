@@ -1,23 +1,26 @@
 //! Native Wayland layer-shell frontend for the optional panel.
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     env,
     fs::{File, OpenOptions, remove_file},
     io::{Seek as _, SeekFrom, Write as _},
     os::fd::AsFd as _,
     os::unix::fs::OpenOptionsExt as _,
     path::PathBuf,
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use fontdb::{Database, Family, Query};
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use nobox_config::{Config, PanelItem, PanelPosition, PanelTaskScope, RgbColor};
-use nobox_desktop::{ApplicationCatalog, DesktopApplication};
+use nobox_desktop::DesktopApplication;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(target_os = "linux")]
+use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{
@@ -43,6 +46,8 @@ use wayland_protocols_wlr::{
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const MAX_BACKING_BUFFERS: usize = 4;
+const MAX_REUSABLE_BUFFERS: usize = 2;
+const MAX_CACHED_GLYPHS: usize = 1_024;
 const MAX_PANEL_DIMENSION: u32 = 16_384;
 const MAX_PANEL_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_TASKS: usize = 4096;
@@ -81,8 +86,11 @@ struct Task {
 
 struct BackingBuffer {
     id: u64,
-    _buffer: wl_buffer::WlBuffer,
-    _file: File,
+    width: u32,
+    height: u32,
+    in_use: bool,
+    buffer: wl_buffer::WlBuffer,
+    file: File,
 }
 
 #[derive(Clone, Copy)]
@@ -90,8 +98,14 @@ struct BufferData {
     id: u64,
 }
 
+struct CachedGlyph {
+    metrics: Metrics,
+    bitmap: Box<[u8]>,
+}
+
 struct TextRenderer {
     font: Font,
+    glyphs: RefCell<HashMap<(char, u16), CachedGlyph>>,
 }
 
 impl TextRenderer {
@@ -126,21 +140,48 @@ impl TextRenderer {
             })
             .context("panel font disappeared while loading")?
             .map_err(|_| anyhow::anyhow!("could not parse the selected panel font"))?;
-        Ok(Self { font })
+        Ok(Self {
+            font,
+            glyphs: RefCell::new(HashMap::new()),
+        })
+    }
+
+    fn ensure_glyph(&self, character: char, em: u16) {
+        let key = (character, em);
+        if self.glyphs.borrow().contains_key(&key) {
+            return;
+        }
+        let (metrics, bitmap) = self.font.rasterize(character, f32::from(em));
+        let mut glyphs = self.glyphs.borrow_mut();
+        if glyphs.len() >= MAX_CACHED_GLYPHS {
+            glyphs.clear();
+        }
+        glyphs.insert(
+            key,
+            CachedGlyph {
+                metrics,
+                bitmap: bitmap.into_boxed_slice(),
+            },
+        );
     }
 
     fn measure(&self, text: &str, pixels: u16) -> i32 {
-        let pixels = f32::from(pixels.max(1));
+        let em = pixels.max(1);
+        let pixels_f32 = f32::from(em);
         let mut width = 0.0_f32;
         let mut previous = None;
         for character in text.chars() {
             if let Some(previous) = previous {
                 width += self
                     .font
-                    .horizontal_kern(previous, character, pixels)
+                    .horizontal_kern(previous, character, pixels_f32)
                     .unwrap_or(0.0);
             }
-            width += self.font.metrics(character, pixels).advance_width;
+            let advance = self.glyphs.borrow().get(&(character, em)).map_or_else(
+                || self.font.metrics(character, pixels_f32).advance_width,
+                |glyph| glyph.metrics.advance_width,
+            );
+            width += advance;
             previous = Some(character);
         }
         width.ceil().clamp(0.0, i32::MAX as f32) as i32
@@ -159,7 +200,8 @@ impl TextRenderer {
         if width <= 0 || height <= 0 {
             return;
         }
-        let em_f32 = f32::from(em.max(1));
+        let em = em.max(1);
+        let em_f32 = f32::from(em);
         let line = self.font.horizontal_line_metrics(em_f32);
         let line_height = line.map_or(em_f32, |metrics| metrics.ascent - metrics.descent);
         let ascent = line.map_or(em_f32 * 0.8, |metrics| metrics.ascent);
@@ -178,7 +220,13 @@ impl TextRenderer {
                         .unwrap_or(0.0),
                 );
             }
-            let (metrics, bitmap) = self.font.rasterize(character, em_f32);
+            self.ensure_glyph(character, em);
+            let glyphs = self.glyphs.borrow();
+            let Some(glyph) = glyphs.get(&(character, em)) else {
+                continue;
+            };
+            let metrics = glyph.metrics;
+            let bitmap = &glyph.bitmap;
             let glyph_left = (pen.round() as i32).saturating_add(metrics.xmin);
             let glyph_top = (baseline.round() as i32)
                 .saturating_sub(i32::try_from(metrics.height).unwrap_or(i32::MAX))
@@ -236,8 +284,11 @@ struct Panel {
     workspaces: Vec<Workspace>,
     tasks: Vec<Task>,
     launchers: Vec<DesktopApplication>,
+    reaper: crate::ChildReaper,
     targets: Vec<HitTarget>,
     buffers: Vec<BackingBuffer>,
+    pixels: Vec<u32>,
+    pixel_bytes: Vec<u8>,
     next_buffer_id: u64,
     width: u32,
     height: u32,
@@ -245,7 +296,7 @@ struct Panel {
     axis_value120: i32,
     axis_discrete: i32,
     text: TextRenderer,
-    content_key: String,
+    last_clock: Option<String>,
     dirty: bool,
     closed: bool,
     fatal_error: Option<String>,
@@ -267,13 +318,7 @@ pub(super) fn run(config: Config, ready: bool) -> Result<()> {
     let mut event_queue = connection.new_event_queue();
     let queue = event_queue.handle();
     connection.display().get_registry(&queue, ());
-    let catalog = ApplicationCatalog::discover();
-    let launchers = config
-        .panel
-        .launchers
-        .iter()
-        .filter_map(|desktop_id| catalog.find(desktop_id).cloned())
-        .collect();
+    let launchers = crate::load_launchers(&config);
     let text = TextRenderer::load(&config.theme.font)?;
     let mut panel = Panel {
         config,
@@ -291,8 +336,11 @@ pub(super) fn run(config: Config, ready: bool) -> Result<()> {
         workspaces: Vec::new(),
         tasks: Vec::new(),
         launchers,
+        reaper: crate::ChildReaper::new(),
         targets: Vec::new(),
         buffers: Vec::new(),
+        pixels: Vec::new(),
+        pixel_bytes: Vec::new(),
         next_buffer_id: 1,
         width: 0,
         height: 0,
@@ -300,7 +348,7 @@ pub(super) fn run(config: Config, ready: bool) -> Result<()> {
         axis_value120: 0,
         axis_discrete: 0,
         text,
-        content_key: String::new(),
+        last_clock: None,
         dirty: true,
         closed: false,
         fatal_error: None,
@@ -319,14 +367,25 @@ pub(super) fn run(config: Config, ready: bool) -> Result<()> {
             continue;
         };
         let mut descriptors = [PollFd::new(&connection, PollFlags::IN)];
-        let timeout = Timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        };
-        if poll(&mut descriptors, Some(&timeout))? > 0
-            && descriptors[0].revents().contains(PollFlags::IN)
-        {
-            read_guard.read()?;
+        let timeout = panel
+            .config
+            .panel
+            .next_clock_update_delay()
+            .map(Timespec::try_from)
+            .transpose()?;
+        match poll(&mut descriptors, timeout.as_ref()) {
+            Ok(_)
+                if descriptors[0]
+                    .revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) =>
+            {
+                break;
+            }
+            Ok(ready) if ready > 0 && descriptors[0].revents().contains(PollFlags::IN) => {
+                read_guard.read()?;
+            }
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     if let Some(error) = panel.fatal_error {
@@ -390,30 +449,16 @@ impl Panel {
     }
 
     fn repaint(&mut self, queue: &QueueHandle<Self>) -> Result<()> {
-        if self.width == 0 || self.height == 0 || self.buffers.len() >= MAX_BACKING_BUFFERS {
+        if self.width == 0 || self.height == 0 {
             return Ok(());
         }
         let panel = &self.config.panel;
         let clock = if panel.show_clock && panel.items.contains(&PanelItem::Clock) {
-            panel.clock_text()?
+            Some(panel.clock_text()?)
         } else {
-            String::new()
+            None
         };
-        let key = format!(
-            "{}x{}:{:?}:{:?}:{}",
-            self.width,
-            self.height,
-            self.workspaces
-                .iter()
-                .map(|workspace| (&workspace.name, workspace.active))
-                .collect::<Vec<_>>(),
-            self.tasks
-                .iter()
-                .map(|task| (&task.title, task.active, task.iconified, task.outputs.len()))
-                .collect::<Vec<_>>(),
-            clock
-        );
-        if !self.dirty && key == self.content_key {
+        if !self.dirty && clock == self.last_clock {
             return Ok(());
         }
         let width = usize::try_from(self.width)?;
@@ -421,33 +466,64 @@ impl Panel {
         let length = width
             .checked_mul(height)
             .context("panel dimensions overflow")?;
-        let mut pixels = vec![argb(self.config.panel.background); length];
+        let reusable_index = self.buffers.iter().position(|backing| {
+            !backing.in_use && backing.width == self.width && backing.height == self.height
+        });
+        if reusable_index.is_none() && self.buffers.len() >= MAX_BACKING_BUFFERS {
+            return Ok(());
+        }
+
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.resize(length, 0);
+        pixels.fill(argb(self.config.panel.background));
         self.targets.clear();
-        self.draw_items(&mut pixels, width, &clock);
-        let bytes = pixels
-            .iter()
-            .flat_map(|pixel| pixel.to_ne_bytes())
-            .collect::<Vec<_>>();
-        let (mut file, path) = create_backing_file(bytes.len(), self.next_buffer_id)?;
-        file.write_all(&bytes)?;
-        file.seek(SeekFrom::Start(0))?;
-        let shm = self.shm.as_ref().expect("validated before repaint");
-        let length_i32 = i32::try_from(bytes.len()).context("panel buffer is too large")?;
-        let pool = shm.create_pool(file.as_fd(), length_i32, queue, ());
-        let id = self.next_buffer_id;
-        self.next_buffer_id = self.next_buffer_id.saturating_add(1);
-        let stride = i32::try_from(self.width.checked_mul(4).context("panel stride overflow")?)?;
-        let buffer = pool.create_buffer(
-            0,
-            i32::try_from(self.width)?,
-            i32::try_from(self.height)?,
-            stride,
-            wl_shm::Format::Argb8888,
-            queue,
-            BufferData { id },
-        );
-        pool.destroy();
-        let _ = remove_file(path);
+        self.draw_items(&mut pixels, width, clock.as_deref().unwrap_or(""));
+        self.pixel_bytes.clear();
+        self.pixel_bytes.reserve(length.saturating_mul(4));
+        for pixel in &pixels {
+            self.pixel_bytes.extend_from_slice(&pixel.to_ne_bytes());
+        }
+        self.pixels = pixels;
+
+        let buffer = if let Some(index) = reusable_index {
+            let backing = &mut self.buffers[index];
+            backing.file.seek(SeekFrom::Start(0))?;
+            backing.file.write_all(&self.pixel_bytes)?;
+            backing.in_use = true;
+            backing.buffer.clone()
+        } else {
+            let id = self.next_buffer_id;
+            self.next_buffer_id = self.next_buffer_id.saturating_add(1);
+            let mut file = create_backing_shm(self.pixel_bytes.len(), id)?;
+            file.write_all(&self.pixel_bytes)?;
+            file.seek(SeekFrom::Start(0))?;
+            let shm = self.shm.as_ref().expect("validated before repaint");
+            let length_i32 =
+                i32::try_from(self.pixel_bytes.len()).context("panel buffer is too large")?;
+            let pool = shm.create_pool(file.as_fd(), length_i32, queue, ());
+            let stride =
+                i32::try_from(self.width.checked_mul(4).context("panel stride overflow")?)?;
+            let buffer = pool.create_buffer(
+                0,
+                i32::try_from(self.width)?,
+                i32::try_from(self.height)?,
+                stride,
+                wl_shm::Format::Argb8888,
+                queue,
+                BufferData { id },
+            );
+            pool.destroy();
+            self.buffers.push(BackingBuffer {
+                id,
+                width: self.width,
+                height: self.height,
+                in_use: true,
+                buffer: buffer.clone(),
+                file,
+            });
+            buffer
+        };
+
         let surface = self.surface.as_ref().expect("initialized before repaint");
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(
@@ -457,12 +533,7 @@ impl Panel {
             i32::try_from(self.height)?,
         );
         surface.commit();
-        self.buffers.push(BackingBuffer {
-            id,
-            _buffer: buffer,
-            _file: file,
-        });
-        self.content_key = key;
+        self.last_clock = clock;
         self.dirty = false;
         if self.ready_requested {
             println!("ready");
@@ -793,46 +864,24 @@ impl Panel {
         }
     }
 
-    fn launch(&self, index: usize) {
-        let Some(application) = self.launchers.get(index) else {
+    fn launch(&mut self, index: usize) {
+        let Some(application) = self.launchers.get(index).cloned() else {
             return;
         };
-        let Some((program, arguments)) = application.command.argv().split_first() else {
-            return;
-        };
-        let mut command = if application.command.requires_terminal() {
-            let terminal = env::var_os("TERMINAL")
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "xterm".into());
-            let mut command = Command::new(terminal);
-            command.arg("-e").arg(program).args(arguments);
-            command
-        } else {
-            let mut command = Command::new(program);
-            command.args(arguments);
-            command
-        };
-        if let Some(directory) = application.command.working_directory() {
-            command.current_dir(directory);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match command.spawn() {
-            Ok(mut child) => {
-                let _ = thread::Builder::new()
-                    .name(format!("panel-launch-{}", child.id()))
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-            }
-            Err(error) => eprintln!(
-                "nobox-panel: could not launch {}: {error}",
-                application.desktop_id
-            ),
-        }
+        self.reaper.launch(&application);
     }
+}
+
+fn create_backing_shm(length: usize, id: u64) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    if let Ok(fd) = memfd_create(c"nobox-panel", MemfdFlags::CLOEXEC) {
+        let file = File::from(fd);
+        file.set_len(u64::try_from(length)?)?;
+        return Ok(file);
+    }
+    let (file, path) = create_backing_file(length, id)?;
+    let _ = remove_file(path);
+    Ok(file)
 }
 
 fn create_backing_file(length: usize, id: u64) -> Result<(File, PathBuf)> {
@@ -979,6 +1028,22 @@ impl Dispatch<wl_buffer::WlBuffer, BufferData> for Panel {
         _queue: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_buffer::Event::Release) {
+            let reusable_count = state
+                .buffers
+                .iter()
+                .filter(|backing| backing.width == state.width && backing.height == state.height)
+                .count();
+            if let Some(backing) = state
+                .buffers
+                .iter_mut()
+                .find(|backing| backing.id == data.id)
+                && backing.width == state.width
+                && backing.height == state.height
+                && reusable_count <= MAX_REUSABLE_BUFFERS
+            {
+                backing.in_use = false;
+                return;
+            }
             buffer.destroy();
             state.buffers.retain(|backing| backing.id != data.id);
         }
@@ -1079,6 +1144,14 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Panel {
                 }
                 state.width = width;
                 state.height = height;
+                state.buffers.retain(|backing| {
+                    if !backing.in_use && (backing.width != width || backing.height != height) {
+                        backing.buffer.destroy();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 state.dirty = true;
             }
             zwlr_layer_surface_v1::Event::Closed => state.closed = true,
@@ -1278,5 +1351,12 @@ mod tests {
         assert_eq!(blend(black, white, 0), black);
         assert_eq!(blend(black, white, 255), white);
         assert_eq!(blend(black, white, 128), 0xff80_8080);
+    }
+
+    #[test]
+    fn backing_shm_allocates_writable_buffer() {
+        let mut file = super::create_backing_shm(128, 1).expect("shm buffer");
+        assert_eq!(file.metadata().expect("shm metadata").len(), 128);
+        std::io::Write::write_all(&mut file, &[7_u8; 128]).expect("write shm bytes");
     }
 }
