@@ -41,6 +41,9 @@ pub const MAX_PANEL_ITEMS: usize = 16;
 /// Maximum number of persistent connector rules accepted from configuration.
 pub const MAX_OUTPUTS: usize = 32;
 
+/// Maximum number of named scratchpads accepted from configuration.
+pub const MAX_SCRATCHPADS: usize = 32;
+
 /// Complete user configuration.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -75,6 +78,8 @@ pub struct Config {
     pub keyboard: KeyboardConfig,
     /// Ordered application-specific policy overrides.
     pub applications: Vec<ApplicationRule>,
+    /// Named on-demand scratchpad windows toggled via `toggle_scratchpad`.
+    pub scratchpads: Vec<ScratchpadConfig>,
     /// WM-mediated agent access, off unless explicitly enabled.
     pub agent: AgentConfig,
 }
@@ -669,6 +674,7 @@ impl Config {
                 return Err(ConfigError::EmptyApplicationSize(index + 1));
             }
         }
+        self.validate_scratchpads()?;
         self.agent.validate()?;
         let mut disabled_bindings = BTreeSet::<&KeySequence>::new();
         for binding in &self.keyboard.disabled_bindings {
@@ -839,6 +845,16 @@ impl Config {
                     });
                 }
             }
+            Action::ToggleScratchpad { name } => {
+                if self.scratchpad(name).is_some() {
+                    None
+                } else {
+                    return Err(ConfigError::UnknownScratchpad {
+                        context: binding(),
+                        name: name.clone(),
+                    });
+                }
+            }
             Action::Execute { .. }
             | Action::LaunchTerminal
             | Action::Screenshot { .. }
@@ -963,6 +979,45 @@ impl Config {
                         count: self.workspaces.names.len(),
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_scratchpads(&self) -> Result<(), ConfigError> {
+        if self.scratchpads.len() > MAX_SCRATCHPADS {
+            return Err(ConfigError::TooManyScratchpads(self.scratchpads.len()));
+        }
+        let mut names = BTreeSet::new();
+        for (index, pad) in self.scratchpads.iter().enumerate() {
+            validate_menu_text(&pad.name)
+                .filter(|name| name.len() <= 64 && name.chars().all(is_menu_id_character))
+                .ok_or(ConfigError::InvalidScratchpadName(index + 1))?;
+            if !names.insert(pad.name.as_str()) {
+                return Err(ConfigError::DuplicateScratchpadName(pad.name.clone()));
+            }
+            if pad.matcher.is_empty() {
+                return Err(ConfigError::EmptyScratchpadMatcher(pad.name.clone()));
+            }
+            for pattern in [
+                pad.matcher.name.as_deref(),
+                pad.matcher.class.as_deref(),
+                pad.matcher.group_name.as_deref(),
+                pad.matcher.group_class.as_deref(),
+                pad.matcher.role.as_deref(),
+                pad.matcher.title.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if pattern.is_empty() {
+                    return Err(ConfigError::EmptyScratchpadPattern(pad.name.clone()));
+                }
+            }
+            if let Some(command) = pad.command.as_deref()
+                && (command.trim().is_empty() || command.contains('\0') || command.len() > 16_384)
+            {
+                return Err(ConfigError::InvalidScratchpadCommand(pad.name.clone()));
             }
         }
         Ok(())
@@ -1486,6 +1541,49 @@ pub enum ApplicationLayer {
     Above,
 }
 
+/// One named scratchpad definition toggled via `toggle_scratchpad`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchpadConfig {
+    /// Unique scratchpad identifier referenced by `toggle_scratchpad`.
+    pub name: String,
+    /// Fields that must all match the managed scratchpad window.
+    #[serde(rename = "match")]
+    pub matcher: ApplicationMatcher,
+    /// Optional shell command to launch on demand when no matching window exists.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Horizontal placement on the target output work area when summoned.
+    #[serde(default)]
+    pub x: Option<AxisPosition>,
+    /// Vertical placement on the target output work area when summoned.
+    #[serde(default)]
+    pub y: Option<AxisPosition>,
+    /// Target outer width on the target output work area when summoned.
+    #[serde(default)]
+    pub width: Option<PositiveRelativeAmount>,
+    /// Target outer height on the target output work area when summoned.
+    #[serde(default)]
+    pub height: Option<PositiveRelativeAmount>,
+    /// Output area on which to summon the scratchpad (defaults to pointer output).
+    #[serde(default = "default_scratchpad_output", alias = "monitor")]
+    pub output: OutputTarget,
+    /// Stacking layer applied when summoned (defaults to `above`).
+    #[serde(default = "default_scratchpad_layer")]
+    pub layer: ApplicationLayer,
+    /// Optional server-side decoration override applied when summoned.
+    #[serde(default)]
+    pub decorated: Option<bool>,
+}
+
+const fn default_scratchpad_output() -> OutputTarget {
+    OutputTarget::Pointer
+}
+
+const fn default_scratchpad_layer() -> ApplicationLayer {
+    ApplicationLayer::Above
+}
+
 impl Config {
     /// Resolves ordered matching application rules; later values override earlier ones.
     #[must_use]
@@ -1497,6 +1595,12 @@ impl Config {
             }
         }
         settings
+    }
+
+    /// Looks up a configured scratchpad by its unique name.
+    #[must_use]
+    pub fn scratchpad(&self, name: &str) -> Option<&ScratchpadConfig> {
+        self.scratchpads.iter().find(|pad| pad.name == name)
     }
 }
 
@@ -2952,6 +3056,11 @@ pub enum Action {
     ShowMenu {
         /// Menu identifier from `menu.definitions`.
         menu: String,
+    },
+    /// Summon, focus, dismiss, or launch a named scratchpad from `[[scratchpads]]`.
+    ToggleScratchpad {
+        /// Unique scratchpad identifier from `[[scratchpads]]`.
+        name: String,
     },
     /// Validate and reload the effective configuration in place.
     Reconfigure,
@@ -4893,6 +5002,32 @@ pub enum ConfigError {
     /// Logical positions are bounded before backend arithmetic.
     #[error("output {0:?} position exceeds the +/-1000000 logical-pixel bound")]
     OutputPositionOutOfRange(String),
+    /// Bound scratchpad count.
+    #[error("scratchpad count {0} exceeds the maximum of 32")]
+    TooManyScratchpads(usize),
+    /// Scratchpad names must be bounded ASCII identifiers.
+    #[error("scratchpad {0} has an invalid name")]
+    InvalidScratchpadName(usize),
+    /// Each scratchpad name must be unique.
+    #[error("scratchpad {0:?} is defined more than once")]
+    DuplicateScratchpadName(String),
+    /// Every scratchpad must specify at least one match predicate.
+    #[error("scratchpad {0:?} must specify at least one match field")]
+    EmptyScratchpadMatcher(String),
+    /// Scratchpad match patterns must not be empty strings.
+    #[error("scratchpad {0:?} contains an empty match pattern")]
+    EmptyScratchpadPattern(String),
+    /// Launch commands on scratchpads must be bounded, NUL-free shell commands.
+    #[error("scratchpad {0:?} requires a non-empty command of at most 16384 bytes")]
+    InvalidScratchpadCommand(String),
+    /// A `toggle_scratchpad` action referenced an undefined scratchpad name.
+    #[error("{context} references unknown scratchpad {name:?}")]
+    UnknownScratchpad {
+        /// Action binding or menu location.
+        context: String,
+        /// Missing scratchpad identifier.
+        name: String,
+    },
 }
 
 /// Error returned for a malformed `#RRGGBB` color.
@@ -6577,6 +6712,99 @@ mod tests {
                 "[wayland]\ninput_method = ['/usr/bin/fcitx5', '{oversized}']"
             )),
             Err(ConfigError::InvalidInputMethodArguments)
+        ));
+    }
+
+    #[test]
+    fn scratchpad_configuration_validates_definitions_and_toggle_actions() {
+        let config = Config::parse(
+            r#"
+[[scratchpads]]
+name = "term"
+command = "xterm -name scratch-term"
+match = { name = "scratch-term" }
+width = "70%"
+height = "60%"
+
+[[scratchpads]]
+name = "notes"
+match = { class = "Notes" }
+layer = "normal"
+output = "primary"
+decorated = false
+
+[[keyboard.bindings]]
+key = "W-grave"
+action = { type = "toggle_scratchpad", name = "term" }
+"#,
+        )
+        .expect("valid scratchpads");
+        let term = config.scratchpad("term").expect("term scratchpad");
+        assert_eq!(term.command.as_deref(), Some("xterm -name scratch-term"));
+        assert_eq!(term.layer, ApplicationLayer::Above);
+        assert_eq!(term.output, OutputTarget::Pointer);
+        assert_eq!(term.decorated, None);
+        assert_eq!(term.width.expect("width").resolve(1000), 700);
+        assert_eq!(term.height.expect("height").resolve(1000), 600);
+
+        let notes = config.scratchpad("notes").expect("notes scratchpad");
+        assert_eq!(notes.layer, ApplicationLayer::Normal);
+        assert_eq!(notes.output, OutputTarget::Primary);
+        assert_eq!(notes.decorated, Some(false));
+
+        assert!(matches!(
+            Config::parse(
+                r#"
+[[keyboard.bindings]]
+key = "W-grave"
+action = { type = "toggle_scratchpad", name = "missing" }
+"#
+            ),
+            Err(ConfigError::UnknownScratchpad { ref name, .. }) if name == "missing"
+        ));
+        assert!(matches!(
+            Config::parse(
+                r#"
+[[scratchpads]]
+name = "term"
+match = {}
+"#
+            ),
+            Err(ConfigError::EmptyScratchpadMatcher(ref name)) if name == "term"
+        ));
+        assert!(matches!(
+            Config::parse(
+                r#"
+[[scratchpads]]
+name = "term"
+match = { name = "" }
+"#
+            ),
+            Err(ConfigError::EmptyScratchpadPattern(ref name)) if name == "term"
+        ));
+        assert!(matches!(
+            Config::parse(
+                r#"
+[[scratchpads]]
+name = "term"
+match = { name = "x" }
+command = "   "
+"#
+            ),
+            Err(ConfigError::InvalidScratchpadCommand(ref name)) if name == "term"
+        ));
+        assert!(matches!(
+            Config::parse(
+                r#"
+[[scratchpads]]
+name = "term"
+match = { name = "x" }
+[[scratchpads]]
+name = "term"
+match = { name = "y" }
+"#
+            ),
+            Err(ConfigError::DuplicateScratchpadName(ref name)) if name == "term"
         ));
     }
 }

@@ -64,23 +64,24 @@ use nobox_config::{
     Config, EdgeDirection, KeyChord, KeyboardConfig, KeyboardModifier, LayerTarget,
     MAX_COMMAND_MENU_BYTES, MarginConfig, MaximizeDirection, MenuDefinition, MenuSource,
     MouseContext, MouseTrigger, OutputTarget, PositiveRelativeAmount, ResizeEdge, RgbColor,
-    ScreenshotTarget, SizeBasis, TitleAlignment, WindowDirection, WorkspacePlacement,
-    mouse_context_chain,
+    ScratchpadConfig, ScreenshotTarget, SizeBasis, TitleAlignment, WindowDirection,
+    WorkspacePlacement, mouse_context_chain,
 };
 use nobox_core::{
     AxisPlacement, BlockingEdgePolicy, CardinalDirection, Client as PolicyClient,
     ClientDecorations, ClientId as PolicyClientId, ClientLayer, ClientPolicy, ClientPresentation,
     ClientRole, ClientSet, DecorationExtents, DecorationOverride, EdgeReservation,
     EdgeReservations, Geometry, Gravity, Output as PolicyOutput, OutputId, OutputSet, ResizeDeltas,
-    ResizeEdges, Size, SizeHints, SpatialDirection, TransientTarget, WorkspaceAssignment,
-    WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout, WorkspaceOrientation,
+    ResizeEdges, ScratchpadToggle, Size, SizeHints, SpatialDirection, TransientTarget,
+    WorkspaceAssignment, WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout,
+    WorkspaceOrientation,
     agent::{
         AgentState, AgentVisibility as AgentClientVisibility, ClientDetails as AgentClientDetails,
         Grant as AgentGrant, SessionStatus as AgentSessionStatus,
     },
     directional_grow_geometry, directional_move_geometry, directional_shrink_geometry,
     directional_target, grow_to_fill_geometry, keyboard_move_geometry, move_resize_geometry,
-    pointer_resize_geometry, relative_resize_geometry, smart_placement,
+    pointer_resize_geometry, relative_resize_geometry, scratchpad_axis_placements, smart_placement,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication};
 use nobox_runtime::session::{
@@ -2677,6 +2678,28 @@ const fn application_layer(layer: ApplicationLayer) -> ClientLayer {
     }
 }
 
+const SCRATCHPAD_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+const SCRATCHPAD_LAUNCH_DEBOUNCE: Duration = Duration::from_secs(2);
+
+fn scratchpad_axis_positions(
+    pad: &ScratchpadConfig,
+) -> (Option<AxisPosition>, Option<AxisPosition>) {
+    let has_explicit_size = pad.width.is_some() || pad.height.is_some();
+    let (x_axis, y_axis) = scratchpad_axis_placements(
+        pad.x.map(|_| AxisPlacement::Start(0)),
+        pad.y.map(|_| AxisPlacement::Start(0)),
+        has_explicit_size,
+    );
+    let resolve = |configured: Option<AxisPosition>, placement: AxisPlacement| match configured {
+        Some(value) => Some(value),
+        None => match placement {
+            AxisPlacement::Center => Some(AxisPosition::Center),
+            _ => None,
+        },
+    };
+    (resolve(pad.x, x_axis), resolve(pad.y, y_axis))
+}
+
 const fn application_kind(role: ClientRole) -> ApplicationKind {
     match role {
         ClientRole::Normal => ApplicationKind::Normal,
@@ -4241,6 +4264,8 @@ struct Compositor {
     text_renderer: Option<TextRenderer>,
     font_generation: u64,
     application_catalog: RefCell<Option<ApplicationCatalog>>,
+    scratchpad_clients: BTreeMap<String, PolicyClientId>,
+    pending_scratchpads: BTreeMap<String, Instant>,
     child_reaper: ChildReaper,
     clients: ClientSet,
     agent_state: AgentState,
@@ -4498,6 +4523,8 @@ impl Compositor {
             text_renderer,
             font_generation: 0,
             application_catalog: RefCell::new(None),
+            scratchpad_clients: BTreeMap::new(),
+            pending_scratchpads: BTreeMap::new(),
             child_reaper: ChildReaper::new(),
             clients,
             agent_state: AgentState::new(),
@@ -5055,6 +5082,10 @@ impl Compositor {
             .set_workspace_layout(configured_workspace_layout(&config));
         self.config = config;
         *self.application_catalog.borrow_mut() = None;
+        self.scratchpad_clients
+            .retain(|name, _| self.config.scratchpad(name).is_some());
+        self.pending_scratchpads
+            .retain(|name, _| self.config.scratchpad(name).is_some());
         self.key_chain = None;
         self.focus_cycle = None;
         self.menu_session = None;
@@ -6007,6 +6038,7 @@ impl Compositor {
             }
             self.space.unmap_elem(&window);
             let _ = self.clients.unmanage(id);
+            self.scratchpad_clients.retain(|_, client| *client != id);
             self.retire_agent_client(id);
             self.session_stacking.remove(&id);
             if let Some(handle) = self.windows[index].foreign_toplevel.take() {
@@ -6334,6 +6366,7 @@ impl Compositor {
                 .map_element(window, (current.geometry.x, current.geometry.y), false);
         }
         self.register_agent_client(id);
+        self.claim_pending_scratchpad(id);
         self.redraw_needed = true;
         self.sync_wlr_foreign_toplevel_protocol();
     }
@@ -8123,6 +8156,7 @@ impl Compositor {
                 self.launch_shell_command(command, true);
             }
             Action::ShowMenu { menu } => self.show_menu(&menu, selected, pointer),
+            Action::ToggleScratchpad { name } => self.toggle_scratchpad(&name),
             Action::Reconfigure => self.reload_requested = true,
             Action::Restart { command } => {
                 self.disposition = RunDisposition::Restart { command };
@@ -12179,6 +12213,171 @@ impl Compositor {
         self.configure_client_geometry(id, extents.content_geometry(outer));
     }
 
+    fn find_scratchpad_client(&mut self, pad: &ScratchpadConfig) -> Option<PolicyClientId> {
+        if let Some(&id) = self.scratchpad_clients.get(&pad.name) {
+            if self.clients.get(id).is_some() {
+                return Some(id);
+            }
+            self.scratchpad_clients.remove(&pad.name);
+        }
+        let matched = self
+            .clients
+            .stacking()
+            .filter(|&id| self.client_matches_matcher(id, &pad.matcher))
+            .last()?;
+        self.scratchpad_clients.insert(pad.name.clone(), matched);
+        Some(matched)
+    }
+
+    fn client_matches_matcher(&self, id: PolicyClientId, matcher: &ApplicationMatcher) -> bool {
+        let Some(client) = self.clients.get(id) else {
+            return false;
+        };
+        let Some(managed) = self.windows.iter().find(|managed| managed.id == id) else {
+            return false;
+        };
+        matcher.matches(ApplicationIdentity {
+            name: &managed.app_name,
+            class: &managed.app_id,
+            group_name: "",
+            group_class: "",
+            role: session_role(client.policy.role),
+            title: &managed.title,
+            kind: application_kind(client.policy.role),
+        })
+    }
+
+    fn apply_scratchpad_presentation(&mut self, id: PolicyClientId, pad: &ScratchpadConfig) {
+        if let Some(operations) = self.clients.get(id).map(|client| client.operations()) {
+            let layer = match application_layer(pad.layer) {
+                ClientLayer::Below if operations.below => Some(ClientLayer::Below),
+                ClientLayer::Normal => Some(ClientLayer::Normal),
+                ClientLayer::Above if operations.above => Some(ClientLayer::Above),
+                ClientLayer::Below | ClientLayer::Above => None,
+            };
+            if let Some(layer) = layer {
+                let _ = self.clients.set_layer(id, layer);
+            }
+        }
+        if let Some(decorated) = pad.decorated {
+            let override_mode = if decorated {
+                DecorationOverride::Default
+            } else {
+                DecorationOverride::Undecorated
+            };
+            self.set_client_decoration(Some(id), override_mode);
+        }
+        let (x, y) = scratchpad_axis_positions(pad);
+        self.apply_absolute_geometry(
+            id,
+            x,
+            y,
+            pad.width,
+            pad.height,
+            SizeBasis::Outer,
+            SizeBasis::Outer,
+            pad.output,
+        );
+    }
+
+    fn claim_pending_scratchpad(&mut self, id: PolicyClientId) {
+        if self.pending_scratchpads.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.pending_scratchpads.retain(|_, launched| {
+            now.saturating_duration_since(*launched) <= SCRATCHPAD_LAUNCH_TIMEOUT
+        });
+        let matched = self
+            .config
+            .scratchpads
+            .iter()
+            .find(|pad| {
+                self.pending_scratchpads.contains_key(&pad.name)
+                    && self.client_matches_matcher(id, &pad.matcher)
+            })
+            .cloned();
+        let Some(pad) = matched else {
+            return;
+        };
+        self.pending_scratchpads.remove(&pad.name);
+        self.scratchpad_clients.insert(pad.name.clone(), id);
+        let _ = self.clients.set_iconic(id, false);
+        self.apply_scratchpad_presentation(id, &pad);
+        let _ = self.clients.focus(id);
+        let _ = self.clients.raise(id);
+        self.sync_focus_and_stacking();
+        self.redraw_needed = true;
+    }
+
+    fn toggle_scratchpad(&mut self, name: &str) {
+        let Some(pad) = self.config.scratchpad(name).cloned() else {
+            warn!(scratchpad = name, "unknown scratchpad requested");
+            return;
+        };
+        let matched = self.find_scratchpad_client(&pad);
+        match self.clients.scratchpad_toggle_decision(matched) {
+            ScratchpadToggle::Summon(id) => {
+                let active_workspace = self.clients.current_workspace();
+                if self.clients.get(id).is_some_and(|client| {
+                    matches!(
+                        client.workspace,
+                        WorkspaceAssignment::Workspace(ws) if ws != active_workspace
+                    )
+                }) {
+                    self.clients.assign_workspace_family(
+                        id,
+                        WorkspaceAssignment::Workspace(active_workspace),
+                    );
+                }
+                let _ = self.clients.set_iconic(id, false);
+                if self.clients.get(id).is_some_and(|client| client.shaded) {
+                    self.set_client_shaded(Some(id), false);
+                }
+                self.apply_scratchpad_presentation(id, &pad);
+                let _ = self.clients.focus(id);
+                let _ = self.clients.raise(id);
+                self.sync_focus_and_stacking();
+                self.redraw_needed = true;
+            }
+            ScratchpadToggle::Focus(id) => {
+                let _ = self.clients.focus(id);
+                let _ = self.clients.raise(id);
+                self.sync_focus_and_stacking();
+                self.redraw_needed = true;
+            }
+            ScratchpadToggle::Dismiss(id) => {
+                let _ = self.clients.set_iconic(id, true);
+                self.sync_focus_and_stacking();
+                self.redraw_needed = true;
+            }
+            ScratchpadToggle::Launch => {
+                let Some(command) = pad.command else {
+                    debug!(
+                        scratchpad = %pad.name,
+                        "no matching scratchpad window and no launch command configured"
+                    );
+                    return;
+                };
+                let now = Instant::now();
+                self.pending_scratchpads.retain(|_, launched| {
+                    now.saturating_duration_since(*launched) <= SCRATCHPAD_LAUNCH_TIMEOUT
+                });
+                if self
+                    .pending_scratchpads
+                    .get(&pad.name)
+                    .is_some_and(|launched| {
+                        now.saturating_duration_since(*launched) < SCRATCHPAD_LAUNCH_DEBOUNCE
+                    })
+                {
+                    return;
+                }
+                self.pending_scratchpads.insert(pad.name.clone(), now);
+                self.launch_shell_command(command, true);
+            }
+        }
+    }
+
     fn focus_direction(&mut self, origin: Option<PolicyClientId>, direction: WindowDirection) {
         let candidates = self.clients.focus_cycle_candidates();
         let Some(selected) = self.directional_focus_candidate(origin, &candidates, direction)
@@ -15202,6 +15401,8 @@ impl XdgShellHandler for Compositor {
             }
             self.remove_wlr_foreign_toplevel(managed.id);
             let _ = self.clients.unmanage(managed.id);
+            self.scratchpad_clients
+                .retain(|_, client| *client != managed.id);
             self.retire_agent_client(managed.id);
             self.session_stacking.remove(&managed.id);
             self.remove_focus_cycle_candidate(managed.id);

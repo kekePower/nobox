@@ -483,6 +483,42 @@ authoritative unless `position.force = true`; restored session state has final
 precedence. Rules affect initial management rather than pinning the client
 against later user actions. The shipped config contains a commented example.
 
+## `[[scratchpads]]`
+
+Named scratchpads let you summon, focus, dismiss, or launch-on-demand any
+matching floating window across workspaces and outputs using
+`{ type = "toggle_scratchpad", name = "..." }` in keyboard, mouse, or menu
+bindings.
+
+```toml
+[[scratchpads]]
+name = "term"
+command = "xterm -name scratch-term"
+match = { name = "scratch-term" }
+width = "70%"
+height = "60%"
+# Optional: x, y (default centered when size/axis is set, or keep current position
+# when all geometry fields are omitted), output ("pointer" by default),
+# layer ("above" by default), decorated (true/false).
+
+[[keyboard.bindings]]
+key = "W-grave"
+action = { type = "toggle_scratchpad", name = "term" }
+```
+
+When toggled:
+
+- If no matching client is managed and `command` is set, Nobox launches it and
+  claims the matching window on map.
+- If the matched client is minimized or on another workspace, Nobox moves it to
+  the active workspace, restores it, applies the scratchpad's layer/geometry on
+  the target output, raises it, and focuses it.
+- If the matched client is already visible on the active workspace and focused,
+  Nobox minimizes it and recovers focus; if visible but unfocused, Nobox raises
+  and focuses it.
+- Once matched, the scratchpad stays bound to that window until it closes, even
+  if the application later changes its title.
+
 ## `[agent]`
 
 The agent seat is off, and no socket exists, unless `[agent].enabled` is set.

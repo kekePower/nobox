@@ -41,24 +41,24 @@ use nobox_config::{
     ApplicationWorkspace, AxisPosition, Config, EdgeDirection, KeyboardModifier, LayerTarget,
     MAX_COMMAND_MENU_BYTES, MAX_WORKSPACES, MaximizeDirection, MenuDefinition, MenuEntry,
     MenuSource, MouseContext, MouseModifier, MouseTrigger, OutputTarget, PositiveRelativeAmount,
-    ResizeEdge, RgbColor, ScreenshotTarget, SizeBasis, StartupNotification, ThemeConfig,
-    TitleAlignment, WindowDirection, WorkspacePlacement, mouse_context_chain,
+    ResizeEdge, RgbColor, ScratchpadConfig, ScreenshotTarget, SizeBasis, StartupNotification,
+    ThemeConfig, TitleAlignment, WindowDirection, WorkspacePlacement, mouse_context_chain,
 };
 use nobox_core::{
     AspectRange, AspectRatio, AxisPlacement, BlockingEdgePolicy, CardinalDirection, Client,
     ClientDecorations, ClientId, ClientLayer, ClientPolicy, ClientPresentation, ClientRole,
     ClientSet, DecorationExtents, DecorationOverride, EdgeReservation, EdgeReservations, Geometry,
     Gravity, Output, OutputCoverage, OutputId, OutputSet, ResizeDeltas, ResizeEdges,
-    RestackDecision, Size, SizeHints, SpatialDirection, TransientTarget, WorkspaceAssignment,
-    WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout, WorkspaceOrientation,
-    adaptive_restack,
+    RestackDecision, ScratchpadToggle, Size, SizeHints, SpatialDirection, TransientTarget,
+    WorkspaceAssignment, WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout,
+    WorkspaceOrientation, adaptive_restack,
     agent::{
         AgentState, AgentVisibility as AgentClientVisibility, ClientDetails as AgentClientDetails,
         Grant as AgentGrant,
     },
     centered_placement, directional_grow_geometry, directional_move_geometry,
     directional_shrink_geometry, directional_target, grow_to_fill_geometry, move_resize_geometry,
-    pointer_resize_geometry, relative_resize_geometry, smart_placement,
+    pointer_resize_geometry, relative_resize_geometry, scratchpad_axis_placements, smart_placement,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication, LaunchCommand};
 use nobox_runtime::{
@@ -1242,6 +1242,8 @@ pub struct WindowManager {
     application_catalog: RefCell<Option<ApplicationCatalog>>,
     clients: ClientSet,
     application_identities: BTreeMap<ClientId, X11ApplicationIdentity>,
+    scratchpad_clients: BTreeMap<String, ClientId>,
+    pending_scratchpads: BTreeMap<String, Instant>,
     titles: BTreeMap<ClientId, String>,
     icons: BTreeMap<ClientId, ClientIcon>,
     struts: BTreeMap<ClientId, EdgeReservations>,
@@ -2052,6 +2054,8 @@ impl WindowManager {
             application_catalog: RefCell::new(None),
             clients,
             application_identities: BTreeMap::new(),
+            scratchpad_clients: BTreeMap::new(),
+            pending_scratchpads: BTreeMap::new(),
             titles: BTreeMap::new(),
             icons: BTreeMap::new(),
             struts: BTreeMap::new(),
@@ -7572,6 +7576,10 @@ impl WindowManager {
         agent_seat_changed: bool,
         title_gc: &ChangeGCAux,
     ) -> Result<(), X11Error> {
+        self.scratchpad_clients
+            .retain(|name, _| self.config.scratchpad(name).is_some());
+        self.pending_scratchpads
+            .retain(|name, _| self.config.scratchpad(name).is_some());
         self.connection.change_gc(self.title_gc, title_gc)?;
         if agent_seat_changed {
             // Turning the seat on or off, or moving its socket, takes effect
@@ -10038,6 +10046,9 @@ impl WindowManager {
                 self.demand_attention(id)?;
             }
         }
+        if map {
+            self.claim_pending_scratchpad(id, self.last_timestamp)?;
+        }
         Ok(())
     }
 
@@ -10092,6 +10103,7 @@ impl WindowManager {
         self.session_identities.remove(&id);
         self.session_stacking.remove(&id);
         self.application_identities.remove(&id);
+        self.scratchpad_clients.retain(|_, client| *client != id);
         self.explicit_desktop_clients.remove(&id);
         if let Some(time_window) = self.client_user_time_windows.remove(&id)
             && self.user_time_windows.get(&time_window) == Some(&id)
@@ -11631,6 +11643,9 @@ impl WindowManager {
             Action::ShowMenu { menu } => {
                 self.show_menu(&menu, target, pointer, timestamp)?;
             }
+            Action::ToggleScratchpad { name } => {
+                self.toggle_scratchpad(&name, target, pointer, timestamp)?;
+            }
             Action::Reconfigure => {
                 self.request_reconfigure()?;
             }
@@ -12869,6 +12884,164 @@ impl WindowManager {
                 gravity: client.gravity,
             },
         )
+    }
+
+    fn find_scratchpad_client(&mut self, pad: &ScratchpadConfig) -> Option<ClientId> {
+        if let Some(&id) = self.scratchpad_clients.get(&pad.name) {
+            if self.clients.get(id).is_some() {
+                return Some(id);
+            }
+            self.scratchpad_clients.remove(&pad.name);
+        }
+        let matched = self
+            .clients
+            .stacking()
+            .filter(|id| {
+                self.application_identities
+                    .get(id)
+                    .is_some_and(|identity| pad.matcher.matches(identity.as_application_identity()))
+            })
+            .last()?;
+        self.scratchpad_clients.insert(pad.name.clone(), matched);
+        Some(matched)
+    }
+
+    fn apply_scratchpad_presentation(
+        &mut self,
+        id: ClientId,
+        pad: &ScratchpadConfig,
+    ) -> Result<(), X11Error> {
+        let window = window_id(id);
+        self.set_client_layer(window, application_layer(pad.layer))?;
+        if let Some(decorated) = pad.decorated {
+            let override_mode = if decorated {
+                DecorationOverride::Default
+            } else {
+                DecorationOverride::Undecorated
+            };
+            self.apply_decoration_override(id, override_mode)?;
+        }
+        let (x, y) = scratchpad_axis_positions(pad);
+        self.apply_absolute_geometry(
+            id,
+            AbsoluteGeometryRequest {
+                x,
+                y,
+                width: pad.width,
+                height: pad.height,
+                width_basis: SizeBasis::Outer,
+                height_basis: SizeBasis::Outer,
+                output: pad.output,
+            },
+        )
+    }
+
+    fn claim_pending_scratchpad(&mut self, id: ClientId, timestamp: u32) -> Result<(), X11Error> {
+        if self.pending_scratchpads.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        self.pending_scratchpads.retain(|_, launched| {
+            now.saturating_duration_since(*launched) <= SCRATCHPAD_LAUNCH_TIMEOUT
+        });
+        let Some(identity) = self.application_identities.get(&id) else {
+            return Ok(());
+        };
+        let app_identity = identity.as_application_identity();
+        let matched = self
+            .config
+            .scratchpads
+            .iter()
+            .find(|pad| {
+                self.pending_scratchpads.contains_key(&pad.name)
+                    && pad.matcher.matches(app_identity)
+            })
+            .cloned();
+        let Some(pad) = matched else {
+            return Ok(());
+        };
+        self.pending_scratchpads.remove(&pad.name);
+        self.scratchpad_clients.insert(pad.name.clone(), id);
+        let window = window_id(id);
+        self.restore(window)?;
+        self.apply_scratchpad_presentation(id, &pad)?;
+        self.raise_within_layer(id)?;
+        let _ = self.focus(window, timestamp)?;
+        Ok(())
+    }
+
+    fn toggle_scratchpad(
+        &mut self,
+        name: &str,
+        target: Option<ClientId>,
+        pointer: Option<PointerInvocation>,
+        timestamp: u32,
+    ) -> Result<(), X11Error> {
+        let Some(pad) = self.config.scratchpad(name).cloned() else {
+            warn!(scratchpad = name, "unknown scratchpad requested");
+            return Ok(());
+        };
+        let matched = self.find_scratchpad_client(&pad);
+        match self.clients.scratchpad_toggle_decision(matched) {
+            ScratchpadToggle::Summon(id) => {
+                let window = window_id(id);
+                let active_workspace = self.clients.current_workspace();
+                if self.clients.get(id).is_some_and(|client| {
+                    matches!(
+                        client.workspace,
+                        WorkspaceAssignment::Workspace(ws) if ws != active_workspace
+                    )
+                }) {
+                    self.move_to_workspace(
+                        id,
+                        WorkspaceAssignment::Workspace(active_workspace),
+                        timestamp,
+                        false,
+                    )?;
+                }
+                self.restore(window)?;
+                if self.clients.get(id).is_some_and(|client| client.shaded) {
+                    self.set_shaded(window, false)?;
+                }
+                self.apply_scratchpad_presentation(id, &pad)?;
+                self.raise_within_layer(id)?;
+                let _ = self.focus(window, timestamp)?;
+            }
+            ScratchpadToggle::Focus(id) => {
+                let window = window_id(id);
+                self.raise_within_layer(id)?;
+                let _ = self.focus(window, timestamp)?;
+            }
+            ScratchpadToggle::Dismiss(id) => {
+                self.iconify(window_id(id))?;
+            }
+            ScratchpadToggle::Launch => {
+                let Some(command) = pad.command else {
+                    debug!(
+                        scratchpad = %pad.name,
+                        "no matching scratchpad window and no launch command configured"
+                    );
+                    return Ok(());
+                };
+                let now = Instant::now();
+                self.pending_scratchpads.retain(|_, launched| {
+                    now.saturating_duration_since(*launched) <= SCRATCHPAD_LAUNCH_TIMEOUT
+                });
+                if self
+                    .pending_scratchpads
+                    .get(&pad.name)
+                    .is_some_and(|launched| {
+                        now.saturating_duration_since(*launched) < SCRATCHPAD_LAUNCH_DEBOUNCE
+                    })
+                {
+                    return Ok(());
+                }
+                self.pending_scratchpads.insert(pad.name.clone(), now);
+                let prepared = self.prepare_execute(command, None, target, pointer)?;
+                self.execute_prepared(prepared, timestamp)?;
+            }
+        }
+        Ok(())
     }
 
     fn request_reconfigure(&self) -> Result<(), X11Error> {
@@ -19561,6 +19734,28 @@ const fn application_layer(layer: ApplicationLayer) -> ClientLayer {
         ApplicationLayer::Normal => ClientLayer::Normal,
         ApplicationLayer::Above => ClientLayer::Above,
     }
+}
+
+const SCRATCHPAD_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+const SCRATCHPAD_LAUNCH_DEBOUNCE: Duration = Duration::from_secs(2);
+
+fn scratchpad_axis_positions(
+    pad: &ScratchpadConfig,
+) -> (Option<AxisPosition>, Option<AxisPosition>) {
+    let has_explicit_size = pad.width.is_some() || pad.height.is_some();
+    let (x_axis, y_axis) = scratchpad_axis_placements(
+        pad.x.map(|_| AxisPlacement::Start(0)),
+        pad.y.map(|_| AxisPlacement::Start(0)),
+        has_explicit_size,
+    );
+    let resolve = |configured: Option<AxisPosition>, placement: AxisPlacement| match configured {
+        Some(value) => Some(value),
+        None => match placement {
+            AxisPlacement::Center => Some(AxisPosition::Center),
+            _ => None,
+        },
+    };
+    (resolve(pad.x, x_axis), resolve(pad.y, y_axis))
 }
 
 const fn session_layer(layer: session::SessionLayer) -> ClientLayer {

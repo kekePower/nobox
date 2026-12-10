@@ -248,6 +248,48 @@ pub enum AxisPlacement {
     End(i32),
 }
 
+/// Protocol-neutral decision for toggling a named scratchpad.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScratchpadToggle {
+    /// No matching client is currently managed; launch the configured command if present.
+    Launch,
+    /// Summon the matched client onto the active workspace, uniconify, and focus it.
+    Summon(ClientId),
+    /// The matched client is already visible on the active workspace but not
+    /// focused; raise and focus it without hiding it.
+    Focus(ClientId),
+    /// The matched client is visible on the active workspace and focused;
+    /// dismiss (iconify) it and recover focus.
+    Dismiss(ClientId),
+}
+
+/// Resolves horizontal and vertical placement axes for summoning a scratchpad.
+///
+/// When neither position nor size is explicitly configured, both axes return
+/// [`AxisPlacement::Keep`] so the window stays where the user last dragged it
+/// (still clamped to the target work area by [`move_resize_geometry`]). When
+/// any dimension or axis is specified, omitted axes default to
+/// [`AxisPlacement::Center`].
+#[must_use]
+pub const fn scratchpad_axis_placements(
+    x: Option<AxisPlacement>,
+    y: Option<AxisPlacement>,
+    has_explicit_size: bool,
+) -> (AxisPlacement, AxisPlacement) {
+    if x.is_none() && y.is_none() && !has_explicit_size {
+        return (AxisPlacement::Keep, AxisPlacement::Keep);
+    }
+    let resolved_x = match x {
+        Some(value) => value,
+        None => AxisPlacement::Center,
+    };
+    let resolved_y = match y {
+        Some(value) => value,
+        None => AxisPlacement::Center,
+    };
+    (resolved_x, resolved_y)
+}
+
 /// Primary ordering used to place workspace indexes into a rectangular grid.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorkspaceOrientation {
@@ -3445,6 +3487,30 @@ impl ClientSet {
         true
     }
 
+    /// Decides how toggling a named scratchpad should act on `matched`.
+    ///
+    /// - No managed client → [`ScratchpadToggle::Launch`].
+    /// - Managed client is iconified or on another workspace → [`ScratchpadToggle::Summon`].
+    /// - Managed client is visible on the active workspace and focused → [`ScratchpadToggle::Dismiss`].
+    /// - Managed client is visible on the active workspace and unfocused → [`ScratchpadToggle::Focus`].
+    #[must_use]
+    pub fn scratchpad_toggle_decision(&self, matched: Option<ClientId>) -> ScratchpadToggle {
+        let Some(id) = matched else {
+            return ScratchpadToggle::Launch;
+        };
+        let Some(client) = self.clients.get(&id) else {
+            return ScratchpadToggle::Launch;
+        };
+        if client.iconic || !self.is_visible_client(client) {
+            return ScratchpadToggle::Summon(id);
+        }
+        if self.focused == Some(id) {
+            ScratchpadToggle::Dismiss(id)
+        } else {
+            ScratchpadToggle::Focus(id)
+        }
+    }
+
     /// Updates whether a titlebar-bearing, non-fullscreen client is shaded.
     pub fn set_shaded(&mut self, id: ClientId, shaded: bool) -> bool {
         let Some(client) = self.clients.get_mut(&id) else {
@@ -6134,6 +6200,65 @@ mod tests {
         assert_eq!(
             clients.focus_target(ClientId::new(1)),
             Some(ClientId::new(1))
+        );
+    }
+
+    #[test]
+    fn scratchpad_toggle_decision_covers_launch_summon_focus_and_dismiss() {
+        let mut clients = ClientSet::default();
+        clients.set_workspace_count(2);
+        assert_eq!(
+            clients.scratchpad_toggle_decision(None),
+            ScratchpadToggle::Launch
+        );
+        assert_eq!(
+            clients.scratchpad_toggle_decision(Some(ClientId::new(99))),
+            ScratchpadToggle::Launch
+        );
+
+        let pad_id = ClientId::new(1);
+        let bg_id = ClientId::new(2);
+        clients.manage(client(1));
+        clients.manage(client(2));
+        clients.focus(pad_id);
+        assert_eq!(
+            clients.scratchpad_toggle_decision(Some(pad_id)),
+            ScratchpadToggle::Dismiss(pad_id)
+        );
+
+        clients.focus(bg_id);
+        assert_eq!(
+            clients.scratchpad_toggle_decision(Some(pad_id)),
+            ScratchpadToggle::Focus(pad_id)
+        );
+
+        clients.set_iconic(pad_id, true);
+        assert_eq!(
+            clients.scratchpad_toggle_decision(Some(pad_id)),
+            ScratchpadToggle::Summon(pad_id)
+        );
+
+        clients.set_iconic(pad_id, false);
+        clients.switch_workspace(WorkspaceId::new(1));
+        assert_eq!(
+            clients.scratchpad_toggle_decision(Some(pad_id)),
+            ScratchpadToggle::Summon(pad_id)
+        );
+    }
+
+    #[test]
+    fn scratchpad_axis_placements_keep_or_center_as_configured() {
+        assert_eq!(
+            scratchpad_axis_placements(None, None, false),
+            (AxisPlacement::Keep, AxisPlacement::Keep)
+        );
+        assert_eq!(
+            scratchpad_axis_placements(None, None, true),
+            (AxisPlacement::Center, AxisPlacement::Center)
+        );
+        assert_eq!(
+            scratchpad_axis_placements(None, Some(AxisPlacement::Start(0)), true),
+            (AxisPlacement::Center, AxisPlacement::Start(0))
         );
     }
 }

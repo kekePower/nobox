@@ -1110,6 +1110,7 @@ impl Compositor {
         }
         self.refresh_x11_relationships();
         self.sync_focus_and_stacking();
+        self.claim_pending_scratchpad(id);
         self.redraw_needed = true;
         info!(
             client = id.raw(),
@@ -1215,6 +1216,8 @@ impl Compositor {
             }
             self.remove_wlr_foreign_toplevel(managed.id);
             let _ = self.clients.unmanage(managed.id);
+            self.scratchpad_clients
+                .retain(|_, client| *client != managed.id);
             self.retire_agent_client(managed.id);
             self.session_stacking.remove(&managed.id);
             self.remove_focus_cycle_candidate(managed.id);
