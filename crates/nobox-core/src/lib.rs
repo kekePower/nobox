@@ -235,6 +235,155 @@ pub enum BlockingEdgePolicy {
     Cross,
 }
 
+/// Default pointer band in logical pixels along a work-area edge that activates Aero-Snap.
+pub const EDGE_SNAP_BAND: u32 = 6;
+
+/// Default corner band in logical pixels along a side or top edge that activates quarter-snapping.
+pub const EDGE_SNAP_CORNER_BAND: u32 = 64;
+
+/// Minimum pointer displacement in pixels before tearing off a maximized or snapped window.
+pub const TEAR_OFF_THRESHOLD: i32 = 4;
+
+/// Edge or corner snap zone triggered when dragging a window to a work-area edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EdgeSnapZone {
+    /// Fill the entire work area (maximize both axes).
+    Maximize,
+    /// Left half of the work area.
+    Left,
+    /// Right half of the work area.
+    Right,
+    /// Top-left quarter of the work area.
+    TopLeft,
+    /// Top-right quarter of the work area.
+    TopRight,
+    /// Bottom-left quarter of the work area.
+    BottomLeft,
+    /// Bottom-right quarter of the work area.
+    BottomRight,
+}
+
+/// Resolves an Aero-Snap zone from the pointer location within a target output's work area.
+///
+/// The pointer must reach within `edge_band` pixels of the left, right, or top
+/// edge of `bounds` so normal Openbox edge resistance (where the window frame
+/// touches an edge while the pointer remains inside the titlebar) never
+/// triggers Aero-Snap unintentionally.
+#[must_use]
+pub fn edge_snap_zone(
+    pointer_x: i32,
+    pointer_y: i32,
+    bounds: Geometry,
+    edge_band: u32,
+    corner_band: u32,
+) -> Option<EdgeSnapZone> {
+    if bounds.width == 0 || bounds.height == 0 {
+        return None;
+    }
+    let band = i64::from(edge_band.clamp(1, 32));
+    let corner_w = i64::from(corner_band.min(bounds.width / 4));
+    let corner_h = i64::from(corner_band.min(bounds.height / 4));
+    let left = i64::from(bounds.x);
+    let top = i64::from(bounds.y);
+    let right = left.saturating_add(i64::from(bounds.width));
+    let bottom = top.saturating_add(i64::from(bounds.height));
+    let px = i64::from(pointer_x);
+    let py = i64::from(pointer_y);
+
+    let near_left = px <= left.saturating_add(band);
+    let near_right = px >= right.saturating_sub(1).saturating_sub(band);
+    let near_top = py <= top.saturating_add(band);
+
+    if near_left {
+        if py < top.saturating_add(corner_h) {
+            Some(EdgeSnapZone::TopLeft)
+        } else if py >= bottom.saturating_sub(corner_h) {
+            Some(EdgeSnapZone::BottomLeft)
+        } else {
+            Some(EdgeSnapZone::Left)
+        }
+    } else if near_right {
+        if py < top.saturating_add(corner_h) {
+            Some(EdgeSnapZone::TopRight)
+        } else if py >= bottom.saturating_sub(corner_h) {
+            Some(EdgeSnapZone::BottomRight)
+        } else {
+            Some(EdgeSnapZone::Right)
+        }
+    } else if near_top {
+        if px < left.saturating_add(corner_w) {
+            Some(EdgeSnapZone::TopLeft)
+        } else if px >= right.saturating_sub(corner_w) {
+            Some(EdgeSnapZone::TopRight)
+        } else {
+            Some(EdgeSnapZone::Maximize)
+        }
+    } else {
+        None
+    }
+}
+
+/// Computes the outer window geometry for an [`EdgeSnapZone`] within `bounds`.
+///
+/// Adjacent halves and quarters partition `bounds` exactly without pixel gaps
+/// or overlaps even when `bounds` has odd width or height.
+#[must_use]
+pub fn edge_snap_geometry(zone: EdgeSnapZone, bounds: Geometry) -> Geometry {
+    let left_w = bounds.width / 2;
+    let right_w = bounds.width.saturating_sub(left_w);
+    let right_x = add_coordinate(bounds.x, left_w);
+    let top_h = bounds.height / 2;
+    let bottom_h = bounds.height.saturating_sub(top_h);
+    let bottom_y = add_coordinate(bounds.y, top_h);
+    match zone {
+        EdgeSnapZone::Maximize => bounds,
+        EdgeSnapZone::Left => Geometry::new(bounds.x, bounds.y, left_w.max(1), bounds.height),
+        EdgeSnapZone::Right => Geometry::new(right_x, bounds.y, right_w.max(1), bounds.height),
+        EdgeSnapZone::TopLeft => Geometry::new(bounds.x, bounds.y, left_w.max(1), top_h.max(1)),
+        EdgeSnapZone::TopRight => Geometry::new(right_x, bounds.y, right_w.max(1), top_h.max(1)),
+        EdgeSnapZone::BottomLeft => {
+            Geometry::new(bounds.x, bottom_y, left_w.max(1), bottom_h.max(1))
+        }
+        EdgeSnapZone::BottomRight => {
+            Geometry::new(right_x, bottom_y, right_w.max(1), bottom_h.max(1))
+        }
+    }
+}
+
+/// Computes the restored outer geometry when tearing off a maximized or snapped window.
+///
+/// Preserves the pointer's proportional horizontal position across the window
+/// and its vertical grab offset from the top edge so the titlebar stays glued
+/// under the cursor as the window shrinks back to `restore_outer_size`.
+#[must_use]
+pub fn tear_off_geometry(
+    current_outer: Geometry,
+    restore_outer_size: Size,
+    pointer_x: i32,
+    pointer_y: i32,
+    bounds: Geometry,
+) -> Geometry {
+    let current_w = i64::from(current_outer.width.max(1));
+    let restore_w = i64::from(restore_outer_size.width.max(1));
+    let restore_h = i64::from(restore_outer_size.height.max(1));
+    let grab_x = i64::from(pointer_x)
+        .saturating_sub(i64::from(current_outer.x))
+        .clamp(0, current_w);
+    let proportional_x = grab_x.saturating_mul(restore_w) / current_w;
+    let grab_y = i64::from(pointer_y)
+        .saturating_sub(i64::from(current_outer.y))
+        .clamp(0, restore_h);
+    let x = i32::try_from(i64::from(pointer_x).saturating_sub(proportional_x)).unwrap_or(bounds.x);
+    let y = i32::try_from(i64::from(pointer_y).saturating_sub(grab_y)).unwrap_or(bounds.y);
+    Geometry::new(
+        x,
+        y,
+        restore_outer_size.width.max(1),
+        restore_outer_size.height.max(1),
+    )
+    .clamp_position(bounds)
+}
+
 /// Placement of one window axis within target bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AxisPlacement {
@@ -735,6 +884,14 @@ pub struct MaximizeState {
     /// Whether the vertical axis fills the available area.
     pub vertical: bool,
     restore: Geometry,
+}
+
+impl MaximizeState {
+    /// Returns the floating geometry that will be restored when maximization ends.
+    #[must_use]
+    pub const fn restore_geometry(self) -> Geometry {
+        self.restore
+    }
 }
 
 /// Active fullscreen state and the geometry restored when it is cleared.
@@ -2767,6 +2924,7 @@ pub struct ClientSet {
     focus_order: BTreeMap<WorkspaceId, Vec<ClientId>>,
     focused: Option<ClientId>,
     showing_desktop: bool,
+    snap_restores: BTreeMap<ClientId, Geometry>,
 }
 
 impl Default for ClientSet {
@@ -2782,6 +2940,7 @@ impl Default for ClientSet {
             focus_order: BTreeMap::new(),
             focused: None,
             showing_desktop: false,
+            snap_restores: BTreeMap::new(),
         }
     }
 }
@@ -2847,6 +3006,7 @@ impl ClientSet {
         }
         self.management_order.retain(|candidate| *candidate != id);
         self.stacking.retain(|candidate| *candidate != id);
+        self.snap_restores.remove(&id);
         for history in self.focus_order.values_mut() {
             history.retain(|candidate| *candidate != id);
         }
@@ -3271,6 +3431,29 @@ impl ClientSet {
         true
     }
 
+    /// Returns the saved pre-snap floating geometry for an edge-snapped client, if any.
+    #[must_use]
+    pub fn snap_restore(&self, id: ClientId) -> Option<Geometry> {
+        self.snap_restores.get(&id).copied()
+    }
+
+    /// Records or clears the saved pre-snap floating geometry for `id`.
+    pub fn set_snap_restore(&mut self, id: ClientId, restore: Option<Geometry>) {
+        match restore {
+            Some(geometry) if self.clients.contains_key(&id) => {
+                self.snap_restores.insert(id, geometry);
+            }
+            _ => {
+                self.snap_restores.remove(&id);
+            }
+        }
+    }
+
+    /// Removes and returns the saved pre-snap floating geometry for `id`, if any.
+    pub fn take_snap_restore(&mut self, id: ClientId) -> Option<Geometry> {
+        self.snap_restores.remove(&id)
+    }
+
     /// Changes maximize axes and returns geometry to apply when state changed.
     pub fn set_maximized(
         &mut self,
@@ -3283,6 +3466,7 @@ impl ClientSet {
         if (horizontal || vertical) && !client.policy.capabilities.maximizable {
             return None;
         }
+        self.snap_restores.remove(&id);
         if let Some(fullscreen) = client.fullscreen {
             let visible = client.geometry;
             client.geometry = fullscreen.restore;
@@ -6260,5 +6444,100 @@ mod tests {
             scratchpad_axis_placements(None, Some(AxisPlacement::Start(0)), true),
             (AxisPlacement::Center, AxisPlacement::Start(0))
         );
+    }
+
+    #[test]
+    fn edge_snap_zone_detects_all_edges_corners_and_ignores_interior() {
+        let bounds = Geometry::new(1920, 28, 1920, 1052);
+        assert_eq!(
+            edge_snap_zone(1922, 500, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::Left)
+        );
+        assert_eq!(
+            edge_snap_zone(3838, 500, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::Right)
+        );
+        assert_eq!(
+            edge_snap_zone(2880, 30, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::Maximize)
+        );
+        assert_eq!(
+            edge_snap_zone(1922, 30, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::TopLeft)
+        );
+        assert_eq!(
+            edge_snap_zone(1950, 30, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::TopLeft)
+        );
+        assert_eq!(
+            edge_snap_zone(3838, 30, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::TopRight)
+        );
+        assert_eq!(
+            edge_snap_zone(1922, 1060, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::BottomLeft)
+        );
+        assert_eq!(
+            edge_snap_zone(3838, 1060, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            Some(EdgeSnapZone::BottomRight)
+        );
+        // Interior pointer (including normal edge-resistance titlebar drags) returns None.
+        assert_eq!(
+            edge_snap_zone(1937, 69, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            None
+        );
+        assert_eq!(
+            edge_snap_zone(2880, 1078, bounds, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_snap_geometry_partitions_odd_bounds_without_gaps() {
+        let bounds = Geometry::new(10, 20, 801, 601);
+        let left = edge_snap_geometry(EdgeSnapZone::Left, bounds);
+        let right = edge_snap_geometry(EdgeSnapZone::Right, bounds);
+        assert_eq!(left, Geometry::new(10, 20, 400, 601));
+        assert_eq!(right, Geometry::new(410, 20, 401, 601));
+        assert_eq!(left.width + right.width, bounds.width);
+
+        let tl = edge_snap_geometry(EdgeSnapZone::TopLeft, bounds);
+        let tr = edge_snap_geometry(EdgeSnapZone::TopRight, bounds);
+        let bl = edge_snap_geometry(EdgeSnapZone::BottomLeft, bounds);
+        let br = edge_snap_geometry(EdgeSnapZone::BottomRight, bounds);
+        assert_eq!(tl, Geometry::new(10, 20, 400, 300));
+        assert_eq!(tr, Geometry::new(410, 20, 401, 300));
+        assert_eq!(bl, Geometry::new(10, 320, 400, 301));
+        assert_eq!(br, Geometry::new(410, 320, 401, 301));
+        assert_eq!(edge_snap_geometry(EdgeSnapZone::Maximize, bounds), bounds);
+    }
+
+    #[test]
+    fn tear_off_geometry_preserves_proportional_pointer_position() {
+        let bounds = Geometry::new(0, 0, 1600, 900);
+        // Grab 25% across a maximized 1600px window (x=400, y=12).
+        // Restored width 400px should place left edge at 400 - 100 = 300, top at 0.
+        let torn = tear_off_geometry(bounds, Size::new(400, 300), 400, 12, bounds);
+        assert_eq!(torn, Geometry::new(300, 0, 400, 300));
+    }
+
+    #[test]
+    fn snap_restore_state_tracks_and_clears_on_maximize_and_unmanage() {
+        let mut clients = ClientSet::default();
+        let id = ClientId::new(7);
+        clients.manage(client(7));
+        let original = Geometry::new(40, 50, 320, 200);
+        clients.set_snap_restore(id, Some(original));
+        assert_eq!(clients.snap_restore(id), Some(original));
+        assert_eq!(clients.take_snap_restore(id), Some(original));
+        assert_eq!(clients.snap_restore(id), None);
+
+        clients.set_snap_restore(id, Some(original));
+        let _ = clients.set_maximized(id, true, true, Geometry::new(0, 0, 800, 600));
+        assert_eq!(clients.snap_restore(id), None);
+
+        clients.set_snap_restore(id, Some(original));
+        assert!(clients.unmanage(id));
+        assert_eq!(clients.snap_restore(id), None);
     }
 }

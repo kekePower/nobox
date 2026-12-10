@@ -2322,6 +2322,10 @@ pub struct MouseConfig {
     pub resize_button: u8,
     /// Snap a moved window beside visible windows within edge resistance.
     pub snap_to_windows: bool,
+    /// Snap a dragged window to work-area halves, quarters, or maximize at screen edges.
+    pub edge_snap: bool,
+    /// Dragging a maximized or edge-snapped window tears it back to its floating size.
+    pub tear_off_maximize: bool,
     /// Distance in pixels at which move and resize edges snap to the work area.
     pub edge_resistance: u32,
     /// Pointer movement required before a drag binding fires.
@@ -2342,6 +2346,8 @@ impl Default for MouseConfig {
             move_button: 1,
             resize_button: 3,
             snap_to_windows: true,
+            edge_snap: true,
+            tear_off_maximize: true,
             edge_resistance: 10,
             drag_threshold: 8,
             double_click_ms: 500,
@@ -5195,6 +5201,12 @@ mod tests {
                 .mouse
                 .snap_to_windows
         );
+        assert!(Config::default().mouse.edge_snap);
+        assert!(Config::default().mouse.tear_off_maximize);
+        let disabled = Config::parse("[mouse]\nedge_snap = false\ntear_off_maximize = false")
+            .expect("edge snap and tear off can be disabled");
+        assert!(!disabled.mouse.edge_snap);
+        assert!(!disabled.mouse.tear_off_maximize);
     }
 
     #[test]

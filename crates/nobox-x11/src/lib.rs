@@ -47,9 +47,10 @@ use nobox_config::{
 use nobox_core::{
     AspectRange, AspectRatio, AxisPlacement, BlockingEdgePolicy, CardinalDirection, Client,
     ClientDecorations, ClientId, ClientLayer, ClientPolicy, ClientPresentation, ClientRole,
-    ClientSet, DecorationExtents, DecorationOverride, EdgeReservation, EdgeReservations, Geometry,
-    Gravity, Output, OutputCoverage, OutputId, OutputSet, ResizeDeltas, ResizeEdges,
-    RestackDecision, ScratchpadToggle, Size, SizeHints, SpatialDirection, TransientTarget,
+    ClientSet, DecorationExtents, DecorationOverride, EDGE_SNAP_BAND, EDGE_SNAP_CORNER_BAND,
+    EdgeReservation, EdgeReservations, EdgeSnapZone, Geometry, Gravity, MaximizeState, Output,
+    OutputCoverage, OutputId, OutputSet, ResizeDeltas, ResizeEdges, RestackDecision,
+    ScratchpadToggle, Size, SizeHints, SpatialDirection, TEAR_OFF_THRESHOLD, TransientTarget,
     WorkspaceAssignment, WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout,
     WorkspaceOrientation, adaptive_restack,
     agent::{
@@ -57,8 +58,9 @@ use nobox_core::{
         Grant as AgentGrant,
     },
     centered_placement, directional_grow_geometry, directional_move_geometry,
-    directional_shrink_geometry, directional_target, grow_to_fill_geometry, move_resize_geometry,
-    pointer_resize_geometry, relative_resize_geometry, scratchpad_axis_placements, smart_placement,
+    directional_shrink_geometry, directional_target, edge_snap_geometry, edge_snap_zone,
+    grow_to_fill_geometry, move_resize_geometry, pointer_resize_geometry, relative_resize_geometry,
+    scratchpad_axis_placements, smart_placement, tear_off_geometry,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication, LaunchCommand};
 use nobox_runtime::{
@@ -13206,6 +13208,10 @@ impl WindowManager {
             .get(&selected)
             .map_or_else(DecorationExtents::default, |frame| frame.extents);
         let outer = visible_outer_geometry(client, extents);
+        self.show_indicator_rect(outer)
+    }
+
+    fn show_indicator_rect(&mut self, outer: Geometry) -> Result<(), X11Error> {
         for (window, geometry) in self
             .focus_indicator
             .windows
@@ -15911,8 +15917,18 @@ impl WindowManager {
         horizontal: bool,
         vertical: bool,
     ) -> Result<(), X11Error> {
+        let available = self.available_geometry(client_id(window));
+        self.set_maximized_in_area(window, horizontal, vertical, available)
+    }
+
+    fn set_maximized_in_area(
+        &mut self,
+        window: Window,
+        horizontal: bool,
+        vertical: bool,
+        available: Geometry,
+    ) -> Result<(), X11Error> {
         let id = client_id(window);
-        let available = self.available_geometry(id);
         let geometry = self
             .clients
             .set_maximized(id, horizontal, vertical, available);
@@ -17300,11 +17316,39 @@ impl WindowManager {
         let Some(client) = self.clients.get(id).copied() else {
             return Ok(());
         };
+        let tear_off_pending = if matches!(start.kind, DragKind::Move)
+            && !start.keyboard
+            && self.config.mouse.tear_off_maximize
+        {
+            if let Some(maximize) = client.maximize {
+                Some(TearOffOrigin {
+                    original_geometry: client.geometry,
+                    restore_geometry: maximize.restore_geometry(),
+                    maximize: Some(maximize),
+                    snap_restore: None,
+                })
+            } else {
+                self.clients
+                    .snap_restore(id)
+                    .map(|snap_restore| TearOffOrigin {
+                        original_geometry: client.geometry,
+                        restore_geometry: snap_restore,
+                        maximize: None,
+                        snap_restore: Some(snap_restore),
+                    })
+            }
+        } else {
+            None
+        };
         let permitted = match start.kind {
-            DragKind::Move => client.policy.capabilities.movable,
-            DragKind::Resize(_) => client.policy.capabilities.resizable,
-        } && client.maximize.is_none()
-            && client.fullscreen.is_none()
+            DragKind::Move => {
+                client.policy.capabilities.movable
+                    && (client.maximize.is_none() || tear_off_pending.is_some())
+            }
+            DragKind::Resize(_) => {
+                client.policy.capabilities.resizable && client.maximize.is_none()
+            }
+        } && client.fullscreen.is_none()
             && !client.iconic
             && self.clients.is_visible(id);
         if !permitted {
@@ -17392,6 +17436,9 @@ impl WindowManager {
             keyboard: start.keyboard,
             keyboard_resize_edge: None,
             pointer_grabbed: start.grab_pointer,
+            tear_off_pending,
+            torn_origin: None,
+            snap_preview: None,
         });
         Ok(())
     }
@@ -17547,6 +17594,21 @@ impl WindowManager {
         }
     }
 
+    fn pointer_work_area(&self, root_x: i32, root_y: i32, id: ClientId) -> Geometry {
+        let workspace = self.clients.get(id).map_or_else(
+            || self.clients.current_workspace(),
+            |client| match client.workspace {
+                WorkspaceAssignment::Workspace(workspace) => workspace,
+                WorkspaceAssignment::All => self.clients.current_workspace(),
+            },
+        );
+        let output = self.outputs.output_for(Geometry::new(root_x, root_y, 1, 1));
+        self.output_work_areas
+            .get(&(output.id, workspace))
+            .copied()
+            .unwrap_or(output.geometry)
+    }
+
     fn pointer_motion(&mut self, root_x: i16, root_y: i16) -> Result<(), X11Error> {
         let Some(drag) = self.drag else {
             return Ok(());
@@ -17554,36 +17616,119 @@ impl WindowManager {
         let dx = i32::from(root_x) - i32::from(drag.pointer_x);
         let dy = i32::from(root_y) - i32::from(drag.pointer_y);
         let id = client_id(drag.window);
-        let bounds = self.available_geometry(id);
-        let resistance = self.config.mouse.edge_resistance;
-        let geometry = match drag.kind {
-            DragKind::Move => {
-                let requested = Geometry::new(
-                    drag.initial.x.saturating_add(dx),
-                    drag.initial.y.saturating_add(dy),
-                    drag.initial.width,
-                    drag.initial.height,
-                );
-                let requested = if self.config.mouse.snap_to_windows {
-                    self.snap_move_to_visible_clients(id, requested, resistance)
-                } else {
-                    requested
-                };
-                requested.snap_movement(bounds, resistance)
+        if let Some(pending) = drag.tear_off_pending {
+            if dx.abs() < TEAR_OFF_THRESHOLD && dy.abs() < TEAR_OFF_THRESHOLD {
+                return Ok(());
             }
-            DragKind::Resize(edges) => self.resize_drag_geometry(
-                id,
-                ResizeDragRequest {
-                    initial: drag.initial,
-                    edges,
-                    dx,
-                    dy,
-                    bounds,
-                    resistance,
-                },
-            ),
-        };
-        self.apply_drag_geometry(id, geometry, self.last_timestamp)
+            let Some(client) = self.clients.get(id).copied() else {
+                return Ok(());
+            };
+            let extents = self
+                .frames
+                .get(&id)
+                .map_or_else(DecorationExtents::default, |frame| frame.extents);
+            let current_outer = extents.outer_geometry(pending.original_geometry);
+            let restore_outer = extents.outer_geometry(pending.restore_geometry);
+            let work_area = self.pointer_work_area(i32::from(root_x), i32::from(root_y), id);
+            let torn_outer = tear_off_geometry(
+                current_outer,
+                Size::new(restore_outer.width, restore_outer.height),
+                i32::from(root_x),
+                i32::from(root_y),
+                work_area,
+            );
+            let torn_raw = extents.content_geometry(torn_outer);
+            let titlebar_height = extents.top.saturating_sub(extents.left);
+            let constrained = x_content_size(
+                client
+                    .size_hints
+                    .constrain(Size::new(torn_raw.width, torn_raw.height)),
+                titlebar_height,
+            );
+            let torn_content = Geometry::new(
+                torn_raw.x,
+                torn_raw.y,
+                constrained.width,
+                constrained.height,
+            );
+            if pending.maximize.is_some() {
+                self.set_maximized(drag.window, false, false)?;
+            } else {
+                self.clients.set_snap_restore(id, None);
+            }
+            self.configure_decorated_client(id, torn_content)?;
+            self.clients.set_geometry(id, torn_content);
+            self.draw_title(id)?;
+            if let Some(active_drag) = self.drag.as_mut() {
+                active_drag.initial = torn_content;
+                active_drag.pointer_x = root_x;
+                active_drag.pointer_y = root_y;
+                active_drag.tear_off_pending = None;
+                active_drag.torn_origin = Some(pending);
+            }
+        } else {
+            let bounds = self.available_geometry(id);
+            let resistance = self.config.mouse.edge_resistance;
+            let geometry = match drag.kind {
+                DragKind::Move => {
+                    let requested = Geometry::new(
+                        drag.initial.x.saturating_add(dx),
+                        drag.initial.y.saturating_add(dy),
+                        drag.initial.width,
+                        drag.initial.height,
+                    );
+                    let requested = if self.config.mouse.snap_to_windows {
+                        self.snap_move_to_visible_clients(id, requested, resistance)
+                    } else {
+                        requested
+                    };
+                    requested.snap_movement(bounds, resistance)
+                }
+                DragKind::Resize(edges) => self.resize_drag_geometry(
+                    id,
+                    ResizeDragRequest {
+                        initial: drag.initial,
+                        edges,
+                        dx,
+                        dy,
+                        bounds,
+                        resistance,
+                    },
+                ),
+            };
+            self.apply_drag_geometry(id, geometry, self.last_timestamp)?;
+        }
+        if matches!(drag.kind, DragKind::Move) && !drag.keyboard && self.config.mouse.edge_snap {
+            let next_preview = self.clients.get(id).copied().and_then(|client| {
+                let ops = client.operations();
+                if !ops.resizable || client.shaded {
+                    return None;
+                }
+                let snap_bounds = self.pointer_work_area(i32::from(root_x), i32::from(root_y), id);
+                let zone = edge_snap_zone(
+                    i32::from(root_x),
+                    i32::from(root_y),
+                    snap_bounds,
+                    EDGE_SNAP_BAND,
+                    EDGE_SNAP_CORNER_BAND,
+                )?;
+                if zone == EdgeSnapZone::Maximize && !ops.maximizable {
+                    return None;
+                }
+                Some((zone, edge_snap_geometry(zone, snap_bounds)))
+            });
+            if next_preview != drag.snap_preview {
+                if let Some(active_drag) = self.drag.as_mut() {
+                    active_drag.snap_preview = next_preview;
+                }
+                if let Some((_, preview_outer)) = next_preview {
+                    self.show_indicator_rect(preview_outer)?;
+                } else {
+                    self.hide_focus_indicator()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn snap_move_to_visible_clients(
@@ -17794,12 +17939,53 @@ impl WindowManager {
         let Some(drag) = self.drag.take() else {
             return Ok(());
         };
+        if drag.snap_preview.is_some() {
+            self.hide_focus_indicator()?;
+        }
         let id = client_id(drag.window);
         if let Some(sync) = drag.sync {
             self.end_sync_resize(sync)?;
             if let Some(geometry) = sync.pending {
                 self.configure_decorated_client(id, geometry)?;
                 self.clients.set_geometry(id, geometry);
+            }
+        }
+        if matches!(drag.kind, DragKind::Resize(_)) {
+            self.clients.set_snap_restore(id, None);
+        } else if let Some((zone, snap_outer)) = drag.snap_preview
+            && let Some(client) = self.clients.get(id).copied()
+        {
+            let extents = self
+                .frames
+                .get(&id)
+                .map_or_else(DecorationExtents::default, |frame| frame.extents);
+            let restore_geometry = drag
+                .torn_origin
+                .map(|origin| origin.restore_geometry)
+                .unwrap_or_else(|| self.clients.snap_restore(id).unwrap_or(drag.initial));
+            if zone == EdgeSnapZone::Maximize {
+                let available = extents.content_geometry(snap_outer);
+                self.clients.set_geometry(id, restore_geometry);
+                self.set_maximized_in_area(drag.window, true, true, available)?;
+            } else {
+                let raw_content = extents.content_geometry(snap_outer);
+                let titlebar_height = extents.top.saturating_sub(extents.left);
+                let constrained = x_content_size(
+                    client
+                        .size_hints
+                        .constrain(Size::new(raw_content.width, raw_content.height)),
+                    titlebar_height,
+                );
+                let content = Geometry::new(
+                    raw_content.x,
+                    raw_content.y,
+                    constrained.width,
+                    constrained.height,
+                );
+                self.configure_decorated_client(id, content)?;
+                self.clients.set_geometry(id, content);
+                self.draw_title(id)?;
+                self.clients.set_snap_restore(id, Some(restore_geometry));
             }
         }
         let coverage_changed = self.refresh_output_coverage(id);
@@ -17824,12 +18010,27 @@ impl WindowManager {
         let Some(drag) = self.drag.take() else {
             return Ok(());
         };
+        if drag.snap_preview.is_some() {
+            self.hide_focus_indicator()?;
+        }
         let id = client_id(drag.window);
         if let Some(sync) = drag.sync {
             self.end_sync_resize(sync)?;
         }
-        self.configure_decorated_client(id, drag.initial)?;
-        self.clients.set_geometry(id, drag.initial);
+        if let Some(origin) = drag.torn_origin {
+            if let Some(maximize) = origin.maximize {
+                self.clients.set_geometry(id, origin.restore_geometry);
+                self.set_maximized(drag.window, maximize.horizontal, maximize.vertical)?;
+            } else {
+                self.configure_decorated_client(id, origin.original_geometry)?;
+                self.clients.set_geometry(id, origin.original_geometry);
+                self.draw_title(id)?;
+                self.clients.set_snap_restore(id, origin.snap_restore);
+            }
+        } else if drag.tear_off_pending.is_none() {
+            self.configure_decorated_client(id, drag.initial)?;
+            self.clients.set_geometry(id, drag.initial);
+        }
         let coverage_changed = self.refresh_output_coverage(id);
         self.connection.ungrab_keyboard(timestamp)?;
         if drag.pointer_grabbed {
@@ -18872,6 +19073,14 @@ enum FocusRaisePolicy {
 }
 
 #[derive(Clone, Copy)]
+struct TearOffOrigin {
+    original_geometry: Geometry,
+    restore_geometry: Geometry,
+    maximize: Option<MaximizeState>,
+    snap_restore: Option<Geometry>,
+}
+
+#[derive(Clone, Copy)]
 struct Drag {
     window: Window,
     kind: DragKind,
@@ -18883,6 +19092,9 @@ struct Drag {
     keyboard: bool,
     keyboard_resize_edge: Option<KeyboardDragDirection>,
     pointer_grabbed: bool,
+    tear_off_pending: Option<TearOffOrigin>,
+    torn_origin: Option<TearOffOrigin>,
+    snap_preview: Option<(EdgeSnapZone, Geometry)>,
 }
 
 #[derive(Clone, Copy)]

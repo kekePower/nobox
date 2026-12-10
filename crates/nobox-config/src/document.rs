@@ -128,6 +128,10 @@ pub enum SettingKey {
     PanelShowClock,
     /// Snap moved windows beside visible peers.
     SnapToWindows,
+    /// Snap dragged windows to work-area halves, quarters, or maximize at screen edges.
+    EdgeSnap,
+    /// Allow dragging maximized or edge-snapped windows back to floating size.
+    TearOffMaximize,
     /// Work-area edge resistance.
     EdgeResistance,
     /// Pointer drag threshold.
@@ -224,6 +228,8 @@ impl SettingKey {
             Self::PanelShowTasks => ("panel", "show_tasks"),
             Self::PanelShowClock => ("panel", "show_clock"),
             Self::SnapToWindows => ("mouse", "snap_to_windows"),
+            Self::EdgeSnap => ("mouse", "edge_snap"),
+            Self::TearOffMaximize => ("mouse", "tear_off_maximize"),
             Self::EdgeResistance => ("mouse", "edge_resistance"),
             Self::DragThreshold => ("mouse", "drag_threshold"),
             Self::DoubleClickMs => ("mouse", "double_click_ms"),
@@ -710,6 +716,8 @@ fn validate_value_type(key: SettingKey, value: &SettingValue) -> Result<(), Sett
         | SettingKey::PanelShowTasks
         | SettingKey::PanelShowClock
         | SettingKey::SnapToWindows
+        | SettingKey::EdgeSnap
+        | SettingKey::TearOffMaximize
         | SettingKey::AgentEnabled => matches!(value, SettingValue::Boolean(_)),
         SettingKey::WorkspaceNames | SettingKey::PanelItems | SettingKey::PanelLaunchers => {
             matches!(value, SettingValue::TextList(_))

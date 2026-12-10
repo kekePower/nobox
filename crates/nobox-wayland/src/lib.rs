@@ -70,9 +70,10 @@ use nobox_config::{
 use nobox_core::{
     AxisPlacement, BlockingEdgePolicy, CardinalDirection, Client as PolicyClient,
     ClientDecorations, ClientId as PolicyClientId, ClientLayer, ClientPolicy, ClientPresentation,
-    ClientRole, ClientSet, DecorationExtents, DecorationOverride, EdgeReservation,
-    EdgeReservations, Geometry, Gravity, Output as PolicyOutput, OutputId, OutputSet, ResizeDeltas,
-    ResizeEdges, ScratchpadToggle, Size, SizeHints, SpatialDirection, TransientTarget,
+    ClientRole, ClientSet, DecorationExtents, DecorationOverride, EDGE_SNAP_BAND,
+    EDGE_SNAP_CORNER_BAND, EdgeReservation, EdgeReservations, EdgeSnapZone, Geometry, Gravity,
+    MaximizeState, Output as PolicyOutput, OutputId, OutputSet, ResizeDeltas, ResizeEdges,
+    ScratchpadToggle, Size, SizeHints, SpatialDirection, TEAR_OFF_THRESHOLD, TransientTarget,
     WorkspaceAssignment, WorkspaceCorner, WorkspaceDirection, WorkspaceId, WorkspaceLayout,
     WorkspaceOrientation,
     agent::{
@@ -80,8 +81,9 @@ use nobox_core::{
         Grant as AgentGrant, SessionStatus as AgentSessionStatus,
     },
     directional_grow_geometry, directional_move_geometry, directional_shrink_geometry,
-    directional_target, grow_to_fill_geometry, keyboard_move_geometry, move_resize_geometry,
-    pointer_resize_geometry, relative_resize_geometry, scratchpad_axis_placements, smart_placement,
+    directional_target, edge_snap_geometry, edge_snap_zone, grow_to_fill_geometry,
+    keyboard_move_geometry, move_resize_geometry, pointer_resize_geometry,
+    relative_resize_geometry, scratchpad_axis_placements, smart_placement, tear_off_geometry,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication};
 use nobox_runtime::session::{
@@ -7589,11 +7591,33 @@ impl Compositor {
         let Some(client) = self.clients.get(id).copied() else {
             return;
         };
+        let tear_off_pending =
+            if matches!(kind, InteractiveKind::Move) && self.config.mouse.tear_off_maximize {
+                if let Some(maximize) = client.maximize {
+                    Some(TearOffOrigin {
+                        original_geometry: client.geometry,
+                        restore_geometry: maximize.restore_geometry(),
+                        maximize: Some(maximize),
+                    })
+                } else {
+                    self.clients
+                        .snap_restore(id)
+                        .map(|snap_restore| TearOffOrigin {
+                            original_geometry: client.geometry,
+                            restore_geometry: snap_restore,
+                            maximize: None,
+                        })
+                }
+            } else {
+                None
+            };
         let operations = client.operations();
         let allowed = match kind {
-            InteractiveKind::Move => operations.movable,
-            InteractiveKind::Resize(_) => operations.resizable,
-        };
+            InteractiveKind::Move => {
+                operations.movable && (client.maximize.is_none() || tear_off_pending.is_some())
+            }
+            InteractiveKind::Resize(_) => operations.resizable && client.maximize.is_none(),
+        } && client.fullscreen.is_none();
         if !allowed {
             return;
         }
@@ -7602,6 +7626,9 @@ impl Compositor {
             kind,
             start_pointer,
             start_geometry: client.geometry,
+            tear_off_pending,
+            torn_origin: None,
+            snap_preview: None,
         });
         if matches!(kind, InteractiveKind::Resize(_))
             && let Some(toplevel) = self.toplevel_for_client(id)
@@ -7650,103 +7677,186 @@ impl Compositor {
         Geometry::new(content.x, content.y, requested.width, requested.height)
     }
 
+    fn pointer_work_area(&self, location: Point<f64, Logical>) -> Geometry {
+        let outputs = self.output_set();
+        let output = outputs.output_for(Geometry::new(
+            location.x.round() as i32,
+            location.y.round() as i32,
+            1,
+            1,
+        ));
+        self.work_area_for_policy_output(output)
+    }
+
     fn update_interactive(&mut self, location: Point<f64, Logical>) {
         let Some(operation) = self.interactive else {
             return;
         };
         let dx = (location.x - operation.start_pointer.x).round() as i32;
         let dy = (location.y - operation.start_pointer.y).round() as i32;
-        let geometry = match operation.kind {
-            InteractiveKind::Move => {
-                let requested = Geometry::new(
-                    operation.start_geometry.x.saturating_add(dx),
-                    operation.start_geometry.y.saturating_add(dy),
-                    operation.start_geometry.width,
-                    operation.start_geometry.height,
-                );
-                let resistance = self.config.mouse.edge_resistance;
-                let requested = if self.config.mouse.snap_to_windows {
-                    self.snap_move_to_visible_clients(operation.id, requested, resistance)
-                } else {
-                    requested
-                };
-                let Some(client) = self.clients.get(operation.id).copied() else {
-                    return;
-                };
-                let extents = self.client_decoration_extents(client);
-                let outer = extents
-                    .outer_geometry(requested)
-                    .snap_movement(self.work_area(), resistance);
-                let content = extents.content_geometry(outer);
-                Geometry::new(content.x, content.y, requested.width, requested.height)
+        if let Some(pending) = operation.tear_off_pending {
+            if dx.abs() < TEAR_OFF_THRESHOLD && dy.abs() < TEAR_OFF_THRESHOLD {
+                return;
             }
-            InteractiveKind::Resize(edges) => {
-                let edges = policy_resize_edges(edges);
-                let Some(client) = self.clients.get(operation.id) else {
-                    return;
-                };
-                let resized = pointer_resize_geometry(
-                    operation.start_geometry,
-                    edges,
-                    dx,
-                    dy,
-                    self.work_area(),
-                    self.config.mouse.edge_resistance,
-                );
-                let constrained = client
-                    .size_hints
-                    .constrain(Size::new(resized.width, resized.height));
-                let initial_right = operation.start_geometry.x.saturating_add(
-                    i32::try_from(operation.start_geometry.width).unwrap_or(i32::MAX),
-                );
-                let initial_bottom = operation.start_geometry.y.saturating_add(
-                    i32::try_from(operation.start_geometry.height).unwrap_or(i32::MAX),
-                );
-                Geometry::new(
-                    if edges.left {
-                        initial_right
-                            .saturating_sub(i32::try_from(constrained.width).unwrap_or(i32::MAX))
-                    } else {
-                        resized.x
-                    },
-                    if edges.top {
-                        initial_bottom
-                            .saturating_sub(i32::try_from(constrained.height).unwrap_or(i32::MAX))
-                    } else {
-                        resized.y
-                    },
-                    constrained.width,
-                    constrained.height,
-                )
+            let Some(client) = self.clients.get(operation.id).copied() else {
+                return;
+            };
+            let extents = self.client_decoration_extents(client);
+            let current_outer = extents.outer_geometry(pending.original_geometry);
+            let restore_outer = extents.outer_geometry(pending.restore_geometry);
+            let work_area = self.pointer_work_area(location);
+            let torn_outer = tear_off_geometry(
+                current_outer,
+                Size::new(restore_outer.width, restore_outer.height),
+                location.x.round() as i32,
+                location.y.round() as i32,
+                work_area,
+            );
+            let torn_raw = extents.content_geometry(torn_outer);
+            let constrained = client
+                .size_hints
+                .constrain(Size::new(torn_raw.width, torn_raw.height));
+            let torn_content = Geometry::new(
+                torn_raw.x,
+                torn_raw.y,
+                constrained.width,
+                constrained.height,
+            );
+            if pending.maximize.is_some() {
+                self.apply_client_maximized_axes(operation.id, false, false);
+            } else {
+                self.clients.set_snap_restore(operation.id, None);
             }
-        };
-        if self.clients.set_geometry(operation.id, geometry) {
-            if let InteractiveKind::Resize(_) = operation.kind
-                && let Some(toplevel) = self
-                    .windows
-                    .iter()
-                    .find(|window| window.id == operation.id)
-                    .and_then(|window| window.window.toplevel().cloned())
-            {
-                self.apply_state_geometry(
-                    &toplevel,
-                    geometry,
-                    Some(xdg_toplevel::State::Resizing),
-                    true,
-                );
-            }
-            #[cfg(feature = "xwayland")]
-            if let Some(window) = self.x11_for_client(operation.id) {
-                self.configure_x11_request(
-                    &window,
-                    Some(geometry.x),
-                    Some(geometry.y),
-                    Some(geometry.width),
-                    Some(geometry.height),
-                );
+            self.configure_client_geometry(operation.id, torn_content);
+            if let Some(active) = self.interactive.as_mut() {
+                active.start_pointer = location;
+                active.start_geometry = torn_content;
+                active.tear_off_pending = None;
+                active.torn_origin = Some(pending);
             }
             self.sync_focus_and_stacking();
             self.redraw_needed = true;
+        } else {
+            let geometry = match operation.kind {
+                InteractiveKind::Move => {
+                    let requested = Geometry::new(
+                        operation.start_geometry.x.saturating_add(dx),
+                        operation.start_geometry.y.saturating_add(dy),
+                        operation.start_geometry.width,
+                        operation.start_geometry.height,
+                    );
+                    let resistance = self.config.mouse.edge_resistance;
+                    let requested = if self.config.mouse.snap_to_windows {
+                        self.snap_move_to_visible_clients(operation.id, requested, resistance)
+                    } else {
+                        requested
+                    };
+                    let Some(client) = self.clients.get(operation.id).copied() else {
+                        return;
+                    };
+                    let extents = self.client_decoration_extents(client);
+                    let outer = extents
+                        .outer_geometry(requested)
+                        .snap_movement(self.work_area(), resistance);
+                    let content = extents.content_geometry(outer);
+                    Geometry::new(content.x, content.y, requested.width, requested.height)
+                }
+                InteractiveKind::Resize(edges) => {
+                    let edges = policy_resize_edges(edges);
+                    let Some(client) = self.clients.get(operation.id) else {
+                        return;
+                    };
+                    let resized = pointer_resize_geometry(
+                        operation.start_geometry,
+                        edges,
+                        dx,
+                        dy,
+                        self.work_area(),
+                        self.config.mouse.edge_resistance,
+                    );
+                    let constrained = client
+                        .size_hints
+                        .constrain(Size::new(resized.width, resized.height));
+                    let initial_right = operation.start_geometry.x.saturating_add(
+                        i32::try_from(operation.start_geometry.width).unwrap_or(i32::MAX),
+                    );
+                    let initial_bottom = operation.start_geometry.y.saturating_add(
+                        i32::try_from(operation.start_geometry.height).unwrap_or(i32::MAX),
+                    );
+                    Geometry::new(
+                        if edges.left {
+                            initial_right.saturating_sub(
+                                i32::try_from(constrained.width).unwrap_or(i32::MAX),
+                            )
+                        } else {
+                            resized.x
+                        },
+                        if edges.top {
+                            initial_bottom.saturating_sub(
+                                i32::try_from(constrained.height).unwrap_or(i32::MAX),
+                            )
+                        } else {
+                            resized.y
+                        },
+                        constrained.width,
+                        constrained.height,
+                    )
+                }
+            };
+            if self.clients.set_geometry(operation.id, geometry) {
+                if let InteractiveKind::Resize(_) = operation.kind
+                    && let Some(toplevel) = self
+                        .windows
+                        .iter()
+                        .find(|window| window.id == operation.id)
+                        .and_then(|window| window.window.toplevel().cloned())
+                {
+                    self.apply_state_geometry(
+                        &toplevel,
+                        geometry,
+                        Some(xdg_toplevel::State::Resizing),
+                        true,
+                    );
+                }
+                #[cfg(feature = "xwayland")]
+                if let Some(window) = self.x11_for_client(operation.id) {
+                    self.configure_x11_request(
+                        &window,
+                        Some(geometry.x),
+                        Some(geometry.y),
+                        Some(geometry.width),
+                        Some(geometry.height),
+                    );
+                }
+                self.sync_focus_and_stacking();
+                self.redraw_needed = true;
+            }
+        }
+        if matches!(operation.kind, InteractiveKind::Move) && self.config.mouse.edge_snap {
+            let next_preview = self.clients.get(operation.id).copied().and_then(|client| {
+                let ops = client.operations();
+                if !ops.resizable || client.shaded {
+                    return None;
+                }
+                let snap_bounds = self.pointer_work_area(location);
+                let zone = edge_snap_zone(
+                    location.x.round() as i32,
+                    location.y.round() as i32,
+                    snap_bounds,
+                    EDGE_SNAP_BAND,
+                    EDGE_SNAP_CORNER_BAND,
+                )?;
+                if zone == EdgeSnapZone::Maximize && !ops.maximizable {
+                    return None;
+                }
+                Some((zone, edge_snap_geometry(zone, snap_bounds)))
+            });
+            if next_preview != operation.snap_preview {
+                if let Some(active) = self.interactive.as_mut() {
+                    active.snap_preview = next_preview;
+                }
+                self.redraw_needed = true;
+            }
         }
     }
 
@@ -7754,20 +7864,57 @@ impl Compositor {
         let Some(operation) = self.interactive.take() else {
             return;
         };
-        if let InteractiveKind::Resize(_) = operation.kind
-            && let Some(toplevel) = self
+        if let InteractiveKind::Resize(_) = operation.kind {
+            self.clients.set_snap_restore(operation.id, None);
+            if let Some(toplevel) = self
                 .windows
                 .iter()
                 .find(|window| window.id == operation.id)
                 .and_then(|window| window.window.toplevel().cloned())
-            && let Some(geometry) = self.clients.get(operation.id).map(|client| client.geometry)
+                && let Some(geometry) = self.clients.get(operation.id).map(|client| client.geometry)
+            {
+                self.apply_state_geometry(
+                    &toplevel,
+                    geometry,
+                    Some(xdg_toplevel::State::Resizing),
+                    false,
+                );
+            }
+        } else if let Some((zone, snap_outer)) = operation.snap_preview
+            && let Some(client) = self.clients.get(operation.id).copied()
         {
-            self.apply_state_geometry(
-                &toplevel,
-                geometry,
-                Some(xdg_toplevel::State::Resizing),
-                false,
-            );
+            let extents = self.client_decoration_extents(client);
+            let restore_geometry = operation
+                .torn_origin
+                .map(|origin| origin.restore_geometry)
+                .unwrap_or_else(|| {
+                    self.clients
+                        .snap_restore(operation.id)
+                        .unwrap_or(operation.start_geometry)
+                });
+            if zone == EdgeSnapZone::Maximize {
+                let available = extents.content_geometry(snap_outer);
+                let _ = self.clients.set_geometry(operation.id, restore_geometry);
+                self.apply_client_maximized_in_area(operation.id, true, true, available);
+            } else {
+                let raw_content = extents.content_geometry(snap_outer);
+                let constrained = client
+                    .size_hints
+                    .constrain(Size::new(raw_content.width, raw_content.height));
+                let content = Geometry::new(
+                    raw_content.x,
+                    raw_content.y,
+                    constrained.width,
+                    constrained.height,
+                );
+                self.configure_client_geometry(operation.id, content);
+                self.clients
+                    .set_snap_restore(operation.id, Some(restore_geometry));
+            }
+            self.sync_focus_and_stacking();
+            self.redraw_needed = true;
+        } else if operation.snap_preview.is_some() {
+            self.redraw_needed = true;
         }
     }
 
@@ -12443,10 +12590,20 @@ impl Compositor {
         horizontal: bool,
         vertical: bool,
     ) {
+        self.apply_client_maximized_in_area(id, horizontal, vertical, self.work_area());
+    }
+
+    fn apply_client_maximized_in_area(
+        &mut self,
+        id: PolicyClientId,
+        horizontal: bool,
+        vertical: bool,
+        available: Geometry,
+    ) {
         let before = self.clients.get(id).and_then(|client| client.maximize);
         let geometry = self
             .clients
-            .set_maximized(id, horizontal, vertical, self.work_area());
+            .set_maximized(id, horizontal, vertical, available);
         let after = self.clients.get(id).and_then(|client| client.maximize);
         let changed = before != after;
         if let Some(toplevel) = self.toplevel_for_client(id) {
@@ -13650,6 +13807,27 @@ impl Compositor {
         elements.extend(self.menu_elements());
         elements.extend(self.agent_indicator_elements());
         elements.extend(self.switcher_elements());
+        elements.extend(self.snap_preview_elements());
+        elements
+    }
+
+    fn snap_preview_elements(&self) -> Vec<SolidColorRenderElement> {
+        let Some((_, preview_outer)) = self.interactive.and_then(|op| op.snap_preview) else {
+            return Vec::new();
+        };
+        let mut elements = Vec::with_capacity(5);
+        let accent = color(self.config.theme.active_border);
+        let thickness = self.config.theme.border_width.max(2);
+        for geometry in outline_geometries(preview_outer, thickness) {
+            if let Some(element) = solid_geometry_element(geometry, accent, Kind::Unspecified) {
+                elements.push(element);
+            }
+        }
+        if let Some(element) =
+            solid_geometry_element_with_alpha(preview_outer, accent, 0.20, Kind::Unspecified)
+        {
+            elements.push(element);
+        }
         elements
     }
 
@@ -15004,11 +15182,21 @@ struct WlrForeignToplevelResourceData {
 }
 
 #[derive(Clone, Copy)]
+struct TearOffOrigin {
+    original_geometry: Geometry,
+    restore_geometry: Geometry,
+    maximize: Option<MaximizeState>,
+}
+
+#[derive(Clone, Copy)]
 struct InteractiveOperation {
     id: PolicyClientId,
     kind: InteractiveKind,
     start_pointer: Point<f64, Logical>,
     start_geometry: Geometry,
+    tear_off_pending: Option<TearOffOrigin>,
+    torn_origin: Option<TearOffOrigin>,
+    snap_preview: Option<(EdgeSnapZone, Geometry)>,
 }
 
 #[derive(Clone, Copy)]
@@ -15209,18 +15397,7 @@ impl XdgShellHandler for Compositor {
         let Some(id) = self.window_for_toplevel(&surface).map(|window| window.id) else {
             return;
         };
-        let Some(client) = self.clients.get(id).copied() else {
-            return;
-        };
-        if !client.operations().movable {
-            return;
-        }
-        self.interactive = Some(InteractiveOperation {
-            id,
-            kind: InteractiveKind::Move,
-            start_pointer: self.pointer_location,
-            start_geometry: client.geometry,
-        });
+        self.start_pointer_interactive(Some(id), InteractiveKind::Move, self.pointer_location);
     }
 
     fn resize_request(
@@ -15236,18 +15413,11 @@ impl XdgShellHandler for Compositor {
         let Some(id) = self.window_for_toplevel(&surface).map(|window| window.id) else {
             return;
         };
-        let Some(client) = self.clients.get(id).copied() else {
-            return;
-        };
-        if !client.operations().resizable {
-            return;
-        }
-        self.interactive = Some(InteractiveOperation {
-            id,
-            kind: InteractiveKind::Resize(edges),
-            start_pointer: self.pointer_location,
-            start_geometry: client.geometry,
-        });
+        self.start_pointer_interactive(
+            Some(id),
+            InteractiveKind::Resize(edges),
+            self.pointer_location,
+        );
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {

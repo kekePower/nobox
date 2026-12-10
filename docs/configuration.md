@@ -300,7 +300,11 @@ context. Resistance is measured in pixels and may be zero to disable all
 magnetic edge snapping.
 `snap_to_windows` is enabled by default and applies that distance to visible
 decorated peers as well as the work-area boundary; Settings exposes it as a
-simple switch.
+simple switch. `edge_snap` (default `true`) previews and snaps a dragged window
+to left/right halves, quarter corners, or full maximize when the pointer reaches
+a work-area edge or corner. `tear_off_maximize` (default `true`) allows dragging
+a maximized or edge-snapped window back to its restored floating size under the
+pointer (cancellable with Escape); both toggles are also exposed in Settings.
 
 ## `[menu]`
 

@@ -494,6 +494,22 @@ fn build_windows_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         "",
         config.mouse.snap_to_windows,
     );
+    add_switch(
+        &interaction,
+        state,
+        SettingKey::EdgeSnap,
+        "Edge snap to halves, quarters, and maximize",
+        "",
+        config.mouse.edge_snap,
+    );
+    add_switch(
+        &interaction,
+        state,
+        SettingKey::TearOffMaximize,
+        "Drag maximized or snapped windows to restore",
+        "",
+        config.mouse.tear_off_maximize,
+    );
     add_spin(
         &interaction,
         state,
