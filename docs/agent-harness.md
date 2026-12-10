@@ -18,7 +18,7 @@ enabled = true
 policy = "ask"
 ```
 
-The settings application has the same controls under **Agent seat**, including
+The settings application has the same controls under **Agent access**, including
 the list of companions that hold a grant and a searchable installed-application
 picker for the independent launch policy. Remember that both gates apply: a
 companion needs the launch capability, and the requested desktop entry must be
@@ -260,7 +260,7 @@ parent; capture scope, visibility, and sensitivity are rechecked at sample time.
   agent traffic, so it works even while a session is flooding the socket.
   Press it again to resume; the grant survives a freeze.
 - **Take a capability back**: remove or edit the grant and reload — the
-  settings application's **Agent seat** page lists stored grants with a remove
+  settings application's **Agent access** page lists stored grants with a remove
   button. Live sessions are re-evaluated immediately, not at their next
   connection.
 - **Turn the seat off entirely**: set `enabled = false` and reload. The socket

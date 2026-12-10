@@ -1,5 +1,7 @@
 //! Native GTK/libadwaita settings application for nobox.
 
+mod panel_components;
+
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -12,9 +14,9 @@ use adw::prelude::*;
 use clap::Parser;
 use gtk::{gdk, gio, glib};
 use nobox_config::{
-    AgentLaunchConfig, AgentPolicy, Config, LaunchPolicy, MAX_LAUNCH_ENTRIES, MAX_WORKSPACES,
-    OutputConfig, OutputModeConfig, OutputPosition, OutputScale, OutputTransform, PanelPosition,
-    PanelTaskScope, RgbColor, TitleAlignment, WorkspaceConfig, config_path,
+    AgentLaunchConfig, AgentPolicy, Config, LaunchPolicy, MAX_WORKSPACES, OutputConfig,
+    OutputModeConfig, OutputPosition, OutputScale, OutputTransform, PanelPosition, PanelTaskScope,
+    RgbColor, TitleAlignment, WorkspaceConfig, config_path,
 };
 use nobox_config::{ConfigDocument, SettingKey, SettingValue};
 use nobox_desktop::{ApplicationCatalog, ApplicationCategory, DesktopApplication};
@@ -122,10 +124,7 @@ struct ApplicationPicker {
 impl ApplicationPicker {
     fn new(state: &Rc<UiState>, launch: Rc<RefCell<AgentLaunchConfig>>) -> Self {
         Self {
-            group: adw::PreferencesGroup::builder()
-                .title("Installed applications")
-                .description("The bounded XDG catalog is read only when a list policy is active.")
-                .build(),
+            group: adw::PreferencesGroup::new(),
             state: Rc::clone(state),
             launch,
             model: RefCell::new(None),
@@ -150,6 +149,17 @@ impl ApplicationPicker {
     fn set_policy(&self, policy: LaunchPolicy) {
         let enabled = policy != LaunchPolicy::Deny;
         self.group.set_visible(enabled);
+        self.group.set_description(match policy {
+            LaunchPolicy::AllowInstalled => {
+                Some("Newly installed apps are allowed unless you select them here.")
+            }
+            _ => None,
+        });
+        self.group.set_title(match policy {
+            LaunchPolicy::Deny => "",
+            LaunchPolicy::AllowListed => "Allowed apps",
+            LaunchPolicy::AllowInstalled => "Blocked apps",
+        });
         if enabled {
             self.load();
         }
@@ -181,6 +191,12 @@ fn main() -> ExitCode {
     app.connect_startup(|_| {
         if let Err(error) = adw::init() {
             eprintln!("nobox-settings: could not initialize libadwaita: {error}");
+        }
+        if let Some(display) = gdk::Display::default() {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(".settings-page row > box.header { min-height: 38px; }
+                .settings-page row > box.header > box.title { margin-top: 4px; margin-bottom: 4px; }");
+            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
     });
     let failed_activate = Rc::clone(&failed);
@@ -220,6 +236,11 @@ fn main() -> ExitCode {
                     document.set_agent_launch_selection("nobox-settings-selected.desktop", true)?;
                     document.set_agent_launch_selection("nobox-settings-user.desktop", true)?;
                     document.set_agent_launch_user_entries(false)?;
+                    panel_components::edit(
+                        &mut document,
+                        nobox_config::PanelItem::Clock,
+                        panel_components::Change::Earlier,
+                    )?;
                     Ok(document)
                 });
                 match launch_result {
@@ -263,13 +284,19 @@ fn build_window(
     let source = gtk::TextBuffer::new(None);
     source.set_text(&original_source);
     let status = gtk::Label::builder()
-        .label(format!("Editing {}", path.display()))
+        .visible(false)
+        .wrap(true)
+        .selectable(true)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(5)
+        .margin_bottom(5)
         .xalign(0.0)
         .hexpand(true)
         .css_classes(["dim-label"])
         .build();
     let preview = gtk::DrawingArea::builder()
-        .height_request(132)
+        .height_request(98)
         .hexpand(true)
         .build();
     let state = Rc::new(UiState {
@@ -285,27 +312,22 @@ fn build_window(
     let stack = gtk::Stack::builder()
         .hexpand(true)
         .vexpand(true)
-        .transition_type(gtk::StackTransitionType::Crossfade)
+        .vhomogeneous(false)
         .build();
     stack.add_titled(
-        &scroll_page(build_behavior_page(&state, &config)),
-        Some("behavior"),
-        "Behavior",
+        &scroll_page(build_windows_page(&state, &config)),
+        Some("windows"),
+        "Windows",
     );
     stack.add_titled(
         &scroll_page(build_workspace_page(&state, &config)),
-        Some("workspaces"),
-        "Desktops",
-    );
-    stack.add_titled(
-        &scroll_page(build_outputs_page(&state, &config)),
-        Some("outputs"),
-        "Displays",
+        Some("desktop"),
+        "Desktop & displays",
     );
     stack.add_titled(
         &scroll_page(build_commands_page(&state, &config)),
         Some("commands"),
-        "Commands",
+        "Keyboard & commands",
     );
     stack.add_titled(
         &scroll_page(build_appearance_page(&state, &config)),
@@ -320,17 +342,17 @@ fn build_window(
     stack.add_titled(
         &scroll_page(build_agent_page(&state, &config)),
         Some("agent"),
-        "Agent seat",
+        "Agent access",
     );
     stack.add_titled(
         &build_advanced_page(&state),
         Some("advanced"),
-        "Advanced TOML",
+        "Config file",
     );
 
     let sidebar = gtk::StackSidebar::builder()
         .stack(&stack)
-        .width_request(190)
+        .width_request(158)
         .vexpand(true)
         .build();
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -348,31 +370,20 @@ fn build_window(
             show_error(&state_save, &error.to_string());
         }
     });
-    let title = adw::WindowTitle::new("nobox preferences", "Policy first. Backend second.");
+    let title = adw::WindowTitle::new("Nobox Settings", "");
     let header = adw::HeaderBar::builder().title_widget(&title).build();
     header.pack_end(&save_button);
-
-    let status_bar = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .margin_top(8)
-        .margin_end(12)
-        .margin_bottom(8)
-        .margin_start(12)
-        .build();
-    status_bar.append(&state.status);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&header);
     root.append(&content);
-    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    root.append(&status_bar);
+    root.append(&state.status);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("nobox preferences")
-        .default_width(980)
-        .default_height(720)
+        .title("Nobox Settings")
+        .default_width(860)
+        .default_height(650)
         .content(&root)
         .build();
     let state_close = Rc::clone(&state);
@@ -380,11 +391,7 @@ fn build_window(
         if buffer_text(&state_close.source) == *state_close.saved_source.borrow() {
             return glib::Propagation::Proceed;
         }
-        let dialog = adw::MessageDialog::new(
-            Some(window),
-            Some("Discard unsaved changes?"),
-            Some("Your saved nobox configuration will remain unchanged."),
-        );
+        let dialog = adw::MessageDialog::new(Some(window), Some("Discard unsaved changes?"), None);
         dialog.add_response("cancel", "Keep editing");
         dialog.add_response("discard", "Discard changes");
         dialog.set_close_response("cancel");
@@ -401,7 +408,7 @@ fn build_window(
     let state_source = Rc::clone(&state);
     state.source.connect_changed(move |_| {
         if !state_source.synchronizing.get() {
-            show_status(&state_source, "Unsaved advanced edits", false);
+            show_status(&state_source, "Unsaved changes", false);
         }
     });
     window.present();
@@ -411,88 +418,53 @@ fn build_window(
 fn page_box() -> gtk::Box {
     gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(24)
-        .margin_top(24)
-        .margin_end(32)
-        .margin_bottom(32)
-        .margin_start(32)
+        .spacing(12)
+        .css_classes(["settings-page"])
+        .margin_top(16)
+        .margin_end(18)
+        .margin_bottom(18)
+        .margin_start(18)
         .build()
 }
 
 fn scroll_page(content: gtk::Box) -> gtk::ScrolledWindow {
-    let clamp = adw::Clamp::builder()
-        .maximum_size(760)
-        .tightening_threshold(560)
-        .child(&content)
-        .build();
     gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&clamp)
+        .child(&content)
         .build()
 }
 
-fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
-    let page = page_box();
-    let keyboard = adw::PreferencesGroup::builder()
-        .title("Keyboard layout")
-        .description("Native Wayland sessions use XKB names. Leave a field empty to use its environment default.")
+fn add_details(page: &gtk::Box, title: &str, content: &impl IsA<gtk::Widget>) {
+    let label = gtk::Label::builder()
+        .label(title)
+        .height_request(30)
+        .css_classes(["heading"])
         .build();
-    add_text(
-        &keyboard,
-        state,
-        "Layout",
-        "Language layout such as no, us, or gb; comma-separate multiple layouts.",
-        &config.keyboard.layout,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::KeyboardLayout,
-    );
-    add_text(
-        &keyboard,
-        state,
-        "Model",
-        "Physical keyboard model, commonly pc105.",
-        &config.keyboard.model,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::KeyboardModel,
-    );
-    add_text(
-        &keyboard,
-        state,
-        "Variant",
-        "Optional layout variant; comma-separate values for multiple layouts.",
-        &config.keyboard.variant,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::KeyboardVariant,
-    );
-    add_text(
-        &keyboard,
-        state,
-        "Options",
-        "Optional comma-separated XKB options, for example compose:rwin.",
-        &config.keyboard.options,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::KeyboardOptions,
-    );
-    page.append(&keyboard);
+    let expander = gtk::Expander::builder()
+        .label_widget(&label)
+        .child(content)
+        .build();
+    expander.update_property(&[gtk::accessible::Property::Label(title)]);
+    page.append(&expander);
+}
 
-    let focus = adw::PreferencesGroup::builder()
-        .title("Focus contract")
-        .description("Choose when nobox may move keyboard focus. These rules apply consistently across workspaces.")
-        .build();
+fn build_windows_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
+    let page = page_box();
+    let focus = adw::PreferencesGroup::builder().title("Focus").build();
     add_switch(
         &focus,
         state,
         SettingKey::FocusNew,
         "Focus new windows",
-        "Give eligible new windows focus when they appear.",
+        "",
         config.focus.focus_new,
     );
     add_switch(
         &focus,
         state,
         SettingKey::FollowMouse,
-        "Follow the pointer",
-        "Focus a window when the pointer enters it.",
+        "Focus windows under the pointer",
+        "",
         config.focus.follow_mouse,
     );
     add_switch(
@@ -500,7 +472,7 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         state,
         SettingKey::PreventFocusStealing,
         "Prevent focus stealing",
-        "Mark stale requests urgent instead of interrupting work.",
+        "Flag background windows that request focus.",
         config.focus.prevent_focus_stealing,
     );
     add_switch(
@@ -508,29 +480,26 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         state,
         SettingKey::RaiseOnFocus,
         "Raise focused windows",
-        "Keep the focused window above overlapping peers.",
+        "",
         config.focus.raise_on_focus,
     );
     page.append(&focus);
 
-    let interaction = adw::PreferencesGroup::builder()
-        .title("Interaction")
-        .description("Small physical thresholds that make pointer operations feel predictable.")
-        .build();
+    let interaction = adw::PreferencesGroup::builder().title("Movement").build();
     add_switch(
         &interaction,
         state,
         SettingKey::SnapToWindows,
         "Snap to nearby windows",
-        "Bring decorated window edges together when moving within the resistance distance.",
+        "",
         config.mouse.snap_to_windows,
     );
     add_spin(
         &interaction,
         state,
         SettingKey::EdgeResistance,
-        "Edge resistance",
-        "Pixels from a work-area or window edge before snapping.",
+        "Snap distance (px)",
+        "",
         config.mouse.edge_resistance,
         0,
         256,
@@ -540,8 +509,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &interaction,
         state,
         SettingKey::DragThreshold,
-        "Drag threshold",
-        "Pointer travel required before a drag begins.",
+        "Drag threshold (px)",
+        "",
         config.mouse.drag_threshold,
         0,
         256,
@@ -551,8 +520,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &interaction,
         state,
         SettingKey::DoubleClickMs,
-        "Double-click interval",
-        "Maximum delay between titlebar clicks, in milliseconds.",
+        "Titlebar double-click interval (ms)",
+        "",
         config.mouse.double_click_ms,
         100,
         2_000,
@@ -562,30 +531,27 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &interaction,
         state,
         SettingKey::CenterFreeSpace,
-        "Center free placement",
-        "Center a new window inside the first completely free field.",
+        "Center new windows in free space",
+        "",
         config.placement.center_free_space,
     );
     page.append(&interaction);
 
-    let overlays = adw::PreferencesGroup::builder()
-        .title("Transient overlays")
-        .description("Switcher and menu dimensions stay bounded by the active output.")
-        .build();
+    let overlays = adw::PreferencesGroup::new();
     add_switch(
         &overlays,
         state,
         SettingKey::SwitcherEnabled,
         "Show the window switcher",
-        "Display titles while cycling with a held modifier.",
+        "",
         config.switcher.enabled,
     );
     add_spin(
         &overlays,
         state,
         SettingKey::SwitcherWidth,
-        "Switcher width",
-        "Preferred width in pixels.",
+        "Switcher width (px)",
+        "",
         config.switcher.width,
         160,
         1_024,
@@ -595,8 +561,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &overlays,
         state,
         SettingKey::SwitcherRowHeight,
-        "Switcher row height",
-        "Height of each visible title row.",
+        "Switcher row height (px)",
+        "",
         config.switcher.row_height,
         16,
         64,
@@ -606,8 +572,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &overlays,
         state,
         SettingKey::SwitcherMaxRows,
-        "Switcher rows",
-        "Maximum visible rows before scrolling.",
+        "Visible switcher rows",
+        "",
         config.switcher.max_rows,
         1,
         32,
@@ -617,8 +583,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &overlays,
         state,
         SettingKey::MenuWidth,
-        "Menu width",
-        "Preferred popup width in pixels.",
+        "Menu width (px)",
+        "",
         config.menu.width,
         120,
         1_024,
@@ -628,8 +594,8 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &overlays,
         state,
         SettingKey::MenuRowHeight,
-        "Menu row height",
-        "Height of menu titles and entries.",
+        "Menu row height (px)",
+        "",
         config.menu.row_height,
         16,
         64,
@@ -639,108 +605,150 @@ fn build_behavior_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &overlays,
         state,
         SettingKey::MenuMaxRows,
-        "Menu rows",
-        "Entries per page; overflow continues through More... submenus.",
+        "Menu entries per page",
+        "",
         config.menu.max_rows,
         2,
         32,
         1,
     );
-    page.append(&overlays);
+    add_details(&page, "Window switcher and menus", &overlays);
     page
+}
+
+fn command_entry(state: &Rc<UiState>, key: SettingKey, text: &str, name: &str) -> gtk::Entry {
+    let entry = gtk::Entry::builder()
+        .text(text)
+        .width_chars(8)
+        .css_classes(["monospace"])
+        .build();
+    entry.update_property(&[gtk::accessible::Property::Label(name)]);
+    let state = Rc::clone(state);
+    entry.connect_changed(move |entry| {
+        apply_setting(&state, key, SettingValue::Text(entry.text().to_string()));
+    });
+    entry
 }
 
 fn build_commands_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     let page = page_box();
-    let launchers = adw::PreferencesGroup::builder()
-        .title("Standard commands")
-        .description("Menus and shortcuts call these semantic actions, so changing a command updates every standard entry point.")
+    let commands = adw::PreferencesGroup::builder()
+        .title("Commands and shortcuts")
+        .description("Shortcut modifiers: C = Ctrl, A = Alt, S = Shift, W = Super.")
         .build();
-    let terminal = add_text(
-        &launchers,
-        state,
-        "Terminal",
-        "Used by the root menu, Super+Enter, and the terminal shortcut below.",
-        &config.commands.terminal,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::TerminalCommand,
-    );
-    terminal.add_css_class("monospace");
-    let session = add_text(
-        &launchers,
-        state,
-        "Session dialog",
-        "Optional. When set, Log out launches this directly; for example, ssdd.",
-        &config.commands.session,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::SessionCommand,
-    );
-    session.set_placeholder_text(Some("Built-in XSMP logout"));
-    session.add_css_class("monospace");
-    page.append(&launchers);
-
-    let screenshots = adw::PreferencesGroup::builder()
-        .title("Screenshots")
-        .description("Keep separate commands because screenshot tools use different active-window arguments.")
+    let grid = gtk::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(6)
         .build();
-    let screen = add_text(
-        &screenshots,
-        state,
-        "Full screen",
-        "Command invoked for a whole-screen capture.",
-        &config.commands.screenshot,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::ScreenshotCommand,
-    );
-    screen.add_css_class("monospace");
-    let window = add_text(
-        &screenshots,
-        state,
-        "Active window",
-        "Command invoked for the focused window and its decoration.",
-        &config.commands.window_screenshot,
-        |value| SettingValue::Text(value.to_owned()),
-        SettingKey::WindowScreenshotCommand,
-    );
-    window.add_css_class("monospace");
-    page.append(&screenshots);
-
-    let shortcuts = adw::PreferencesGroup::builder()
-        .title("Common shortcuts")
-        .description("Use C, A, S, and W for Control, Alt, Shift, and Super, followed by an X11 keysym name.")
-        .build();
-    for (title, subtitle, current, key) in [
+    for (column, title) in [(1, "Command"), (2, "Shortcut")] {
+        grid.attach(
+            &gtk::Label::builder()
+                .label(title)
+                .xalign(0.0)
+                .css_classes(["heading"])
+                .build(),
+            column,
+            0,
+            1,
+            1,
+        );
+    }
+    for (index, (title, command, key, shortcut)) in [
         (
             "Terminal",
-            "Additional traditional shortcut; Super+Enter remains available.",
-            config.shortcuts.terminal.to_string(),
-            SettingKey::TerminalShortcut,
+            &config.commands.terminal,
+            SettingKey::TerminalCommand,
+            Some((
+                config.shortcuts.terminal.to_string(),
+                SettingKey::TerminalShortcut,
+            )),
         ),
         (
-            "Full-screen screenshot",
-            "Default: Print.",
-            config.shortcuts.screenshot.to_string(),
-            SettingKey::ScreenshotShortcut,
+            "Full screenshot",
+            &config.commands.screenshot,
+            SettingKey::ScreenshotCommand,
+            Some((
+                config.shortcuts.screenshot.to_string(),
+                SettingKey::ScreenshotShortcut,
+            )),
         ),
         (
-            "Active-window screenshot",
-            "Default: Alt+Print.",
-            config.shortcuts.window_screenshot.to_string(),
-            SettingKey::WindowScreenshotShortcut,
+            "Window screenshot",
+            &config.commands.window_screenshot,
+            SettingKey::WindowScreenshotCommand,
+            Some((
+                config.shortcuts.window_screenshot.to_string(),
+                SettingKey::WindowScreenshotShortcut,
+            )),
         ),
-    ] {
-        let entry = add_text(
-            &shortcuts,
-            state,
-            title,
-            subtitle,
-            &current,
-            |value| SettingValue::Text(value.to_owned()),
-            key,
-        );
-        entry.add_css_class("monospace");
+        (
+            "Log out",
+            &config.commands.session,
+            SettingKey::SessionCommand,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = index as i32 + 1;
+        let label = gtk::Label::builder().label(title).xalign(0.0).build();
+        grid.attach(&label, 0, row, 1, 1);
+        let entry = command_entry(state, key, command, &format!("{title} command"));
+        entry.set_hexpand(true);
+        grid.attach(&entry, 1, row, 1, 1);
+        if let Some((shortcut, key)) = shortcut {
+            let entry = command_entry(state, key, &shortcut, &format!("{title} shortcut"));
+            if key == SettingKey::TerminalShortcut {
+                entry.set_tooltip_text(Some("Super+Enter also opens the terminal."));
+            }
+            grid.attach(&entry, 2, row, 1, 1);
+        } else {
+            entry.set_placeholder_text(Some("Built-in logout"));
+        }
     }
-    page.append(&shortcuts);
+    commands.add(&grid);
+    page.append(&commands);
+    let keyboard = adw::PreferencesGroup::builder()
+        .description("Use XKB names. Leave fields blank for system defaults.")
+        .build();
+    add_text(
+        &keyboard,
+        state,
+        "Layout",
+        "Separate layouts with commas, e.g. us,no.",
+        &config.keyboard.layout,
+        |value| SettingValue::Text(value.to_owned()),
+        SettingKey::KeyboardLayout,
+    );
+    add_text(
+        &keyboard,
+        state,
+        "Model",
+        "For example, pc105.",
+        &config.keyboard.model,
+        |value| SettingValue::Text(value.to_owned()),
+        SettingKey::KeyboardModel,
+    );
+    add_text(
+        &keyboard,
+        state,
+        "Variant",
+        "Use one variant per layout, in the same order.",
+        &config.keyboard.variant,
+        |value| SettingValue::Text(value.to_owned()),
+        SettingKey::KeyboardVariant,
+    );
+    add_text(
+        &keyboard,
+        state,
+        "Options",
+        "For example, compose:rwin.",
+        &config.keyboard.options,
+        |value| SettingValue::Text(value.to_owned()),
+        SettingKey::KeyboardOptions,
+    );
+    add_details(&page, "Keyboard layout (Wayland)", &keyboard);
     page
 }
 
@@ -748,7 +756,6 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     let page = page_box();
     let layout = adw::PreferencesGroup::builder()
         .title("Desktop layout")
-        .description("Four desktops match the Openbox default. Arrange them as one row or a directional grid.")
         .build();
     let count_row = adw::SpinRow::with_range(
         1.0,
@@ -756,7 +763,7 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         1.0,
     );
     count_row.set_title("Number of desktops");
-    count_row.set_subtitle("Add or remove desktops while keeping existing names in order.");
+    count_row.set_subtitle("Windows on removed desktops move to the last desktop.");
     count_row.set_value(config.workspaces.names.len() as f64);
     layout.add(&count_row);
     let columns_row = add_spin(
@@ -764,7 +771,7 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         state,
         SettingKey::WorkspaceColumns,
         "Grid columns",
-        "Use zero for one row; otherwise choose a fixed column count.",
+        "Use 0 for a single row.",
         config.workspaces.columns,
         0,
         u32::try_from(config.workspaces.names.len()).unwrap_or(u32::MAX),
@@ -774,16 +781,16 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &layout,
         state,
         SettingKey::WorkspaceWrap,
-        "Default wrap policy",
-        "Custom directional actions inherit this unless they set wrap explicitly.",
+        "Wrap at the last desktop",
+        "Applies to directional desktop shortcuts.",
         config.workspaces.wrap,
     );
     let initial_row = add_spin(
         &layout,
         state,
         SettingKey::InitialWorkspace,
-        "Initial desktop",
-        "Selected whenever Nobox starts, including after a saved session.",
+        "Startup desktop",
+        "",
         config.workspaces.initial,
         1,
         u32::try_from(config.workspaces.names.len()).unwrap_or(32),
@@ -791,10 +798,7 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     );
     page.append(&layout);
 
-    let names = adw::PreferencesGroup::builder()
-        .title("Desktop names")
-        .description("Names appear in the panel, menus, and desktop-switching interfaces.")
-        .build();
+    let names = adw::PreferencesGroup::new();
     let controls = Rc::new(
         (0..MAX_WORKSPACES)
             .map(|index| {
@@ -810,7 +814,7 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
                             .get(index)
                             .map_or_else(|| index.saturating_add(1).to_string(), Clone::clone),
                     )
-                    .width_chars(24)
+                    .width_chars(16)
                     .valign(gtk::Align::Center)
                     .build();
                 row.add_suffix(&entry);
@@ -879,11 +883,10 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         initial_row.set_value(f64::from(workspace.initial));
         state_for_count.synchronizing.set(false);
     });
-    page.append(&names);
+    add_details(&page, "Desktop names", &names);
 
     let margins = adw::PreferencesGroup::builder()
-        .title("Reserved screen edges")
-        .description("Keep windows away from outer screen edges independently of panels.")
+        .description("Space to reserve at each screen edge, in pixels.")
         .build();
     for (key, title, value) in [
         (SettingKey::MarginTop, "Top", config.margins.top),
@@ -891,42 +894,13 @@ fn build_workspace_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         (SettingKey::MarginBottom, "Bottom", config.margins.bottom),
         (SettingKey::MarginLeft, "Left", config.margins.left),
     ] {
-        add_spin(
-            &margins,
-            state,
-            key,
-            title,
-            "Reserved pixels.",
-            value,
-            0,
-            16_384,
-            1,
-        );
+        add_spin(&margins, state, key, title, "", value, 0, 16_384, 1);
     }
-    page.append(&margins);
+    add_details(&page, "Screen margins", &margins);
 
-    let explanation = adw::PreferencesGroup::builder()
-        .title("What stays stable")
-        .description("Changing the count keeps existing windows on a valid desktop. Removing a desktop merges its clients into the final remaining desktop.")
-        .build();
-    page.append(&explanation);
-    page
-}
-
-fn build_outputs_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
-    let page = page_box();
-    let explanation = adw::PreferencesGroup::builder()
-        .title("Direct Wayland displays")
-        .description("An empty rule list uses every connected display at its preferred mode and arranges them from left to right. Add exact connector names only when you want to override that automatic topology.")
-        .build();
-    page.append(&explanation);
-
-    let editor = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(24)
-        .build();
-    populate_output_editor(&editor, state, &config.outputs.entries);
-    page.append(&editor);
+    let displays = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    populate_output_editor(&displays, state, &config.outputs.entries);
+    add_details(&page, "Displays (Wayland)", &displays);
     page
 }
 
@@ -945,13 +919,9 @@ fn refresh_output_editor(editor: &gtk::Box, state: &Rc<UiState>) {
 
 fn populate_output_editor(editor: &gtk::Box, state: &Rc<UiState>, outputs: &[OutputConfig]) {
     let topology = adw::PreferencesGroup::builder()
-        .title("Topology rules")
-        .description("Connector names are the stable DRM names shown by nobox doctor, such as eDP-1, DP-1, or HDMI-A-1.")
+        .description("Displays use their preferred mode from left to right. Find connector names with nobox doctor.")
         .build();
-    let add_row = adw::ActionRow::builder()
-        .title("Add a connector")
-        .subtitle("The new rule starts enabled with preferred mode, automatic position, normal transform, and 100% scale.")
-        .build();
+    let add_row = adw::ActionRow::builder().title("Connector name").build();
     let connector = gtk::Entry::builder()
         .placeholder_text("eDP-1")
         .width_chars(18)
@@ -1001,10 +971,11 @@ fn populate_output_editor(editor: &gtk::Box, state: &Rc<UiState>, outputs: &[Out
         .unwrap_or(0);
     let primary = adw::ComboRow::builder()
         .title("Primary display")
-        .subtitle("Automatic chooses the first active connector in the planned topology.")
+        .subtitle("Automatic uses the first active display.")
         .model(&options)
         .selected(selected)
         .build();
+    primary.set_visible(!enabled.is_empty());
     let enabled = Rc::new(enabled);
     let state_primary = Rc::clone(state);
     let editor_primary = editor.clone();
@@ -1023,15 +994,6 @@ fn populate_output_editor(editor: &gtk::Box, state: &Rc<UiState>, outputs: &[Out
     topology.add(&primary);
     editor.append(&topology);
 
-    if outputs.is_empty() {
-        let automatic = adw::PreferencesGroup::builder()
-            .title("Automatic layout is active")
-            .description("No connector-specific state is stored. Hotplugged displays will join the desktop automatically.")
-            .build();
-        editor.append(&automatic);
-        return;
-    }
-
     for (index, output) in outputs.iter().enumerate() {
         add_output_group(editor, state, index, output);
     }
@@ -1040,12 +1002,10 @@ fn populate_output_editor(editor: &gtk::Box, state: &Rc<UiState>, outputs: &[Out
 fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output: &OutputConfig) {
     let group = adw::PreferencesGroup::builder()
         .title(output.name.as_str())
-        .description("A saved rule is applied whenever this exact connector is present.")
         .build();
 
     let enabled = adw::SwitchRow::builder()
         .title("Enable this display")
-        .subtitle("A disabled connector remains dark when it is detected.")
         .active(output.enabled)
         .build();
     let state_enabled = Rc::clone(state);
@@ -1065,7 +1025,7 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
 
     let mode_row = adw::ActionRow::builder()
         .title("Mode")
-        .subtitle("Leave blank for the preferred mode, or use WIDTHxHEIGHT with optional @HZ.")
+        .subtitle("For example, 1920x1080@60.")
         .build();
     let mode = gtk::Entry::builder()
         .text(
@@ -1100,13 +1060,12 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
     let automatic = output.position.is_none();
     let automatic_position = adw::SwitchRow::builder()
         .title("Automatic position")
-        .subtitle("Place this display after earlier active connectors.")
         .active(automatic)
         .build();
     group.add(&automatic_position);
     let position = output.position.unwrap_or(OutputPosition { x: 0, y: 0 });
-    let x = output_position_row("Horizontal position", position.x, automatic);
-    let y = output_position_row("Vertical position", position.y, automatic);
+    let x = output_position_row("Horizontal position (px)", position.x, automatic);
+    let y = output_position_row("Vertical position (px)", position.y, automatic);
     group.add(&x);
     group.add(&y);
     let state_automatic = Rc::clone(state);
@@ -1121,8 +1080,8 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
         if apply_output_update(&state_automatic, index, move |output| {
             output.position = position;
         }) {
-            x_automatic.set_sensitive(!automatic);
-            y_automatic.set_sensitive(!automatic);
+            x_automatic.set_visible(!automatic);
+            y_automatic.set_visible(!automatic);
         }
     });
     let state_x = Rc::clone(state);
@@ -1155,8 +1114,7 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
         "Flip and rotate 270°",
     ]);
     let transform = adw::ComboRow::builder()
-        .title("Transform")
-        .subtitle("Rotate or mirror the physical display before logical layout.")
+        .title("Orientation")
         .model(&transforms)
         .selected(output_transform_index(output.transform))
         .build();
@@ -1173,7 +1131,7 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
 
     let scale = adw::SpinRow::with_range(0.5, 8.0, 1.0 / 120.0);
     scale.set_title("Scale");
-    scale.set_subtitle("Logical scale from 50% to 800%, in exact 1/120 increments.");
+    scale.set_subtitle("1 means 100%.");
     scale.set_digits(3);
     scale.set_value(output.scale.factor());
     let state_scale = Rc::clone(state);
@@ -1188,7 +1146,7 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
 
     let remove_row = adw::ActionRow::builder()
         .title("Remove connector rule")
-        .subtitle("The connector will return to automatic output handling.")
+        .subtitle("Restores automatic settings.")
         .build();
     let remove = gtk::Button::builder()
         .label("Remove")
@@ -1210,9 +1168,8 @@ fn add_output_group(editor: &gtk::Box, state: &Rc<UiState>, index: usize, output
 fn output_position_row(title: &str, value: i32, automatic: bool) -> adw::SpinRow {
     let row = adw::SpinRow::with_range(-1_000_000.0, 1_000_000.0, 1.0);
     row.set_title(title);
-    row.set_subtitle("Logical pixels; negative coordinates are supported.");
     row.set_value(f64::from(value));
-    row.set_sensitive(!automatic);
+    row.set_visible(!automatic);
     row
 }
 
@@ -1245,23 +1202,19 @@ const fn output_transform_at(index: u32) -> Option<OutputTransform> {
 
 fn build_appearance_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     let page = page_box();
-    let preview_group = adw::PreferencesGroup::builder()
-        .title("Window chrome specimen")
-        .description("The active frame is shown at full height; inactive and urgent states remain visible as compact references.")
-        .build();
+    let preview_group = adw::PreferencesGroup::builder().title("Preview").build();
     preview_group.add(&state.preview);
     page.append(&preview_group);
 
     let geometry = adw::PreferencesGroup::builder()
-        .title("Frame geometry")
-        .description("Nobox measures the selected X11 core font on the server before applying it.")
+        .title("Window frame")
         .build();
     add_spin(
         &geometry,
         state,
         SettingKey::BorderWidth,
-        "Border width",
-        "Pixels around the framed client.",
+        "Border width (px)",
+        "",
         config.theme.border_width,
         0,
         64,
@@ -1271,8 +1224,8 @@ fn build_appearance_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &geometry,
         state,
         SettingKey::TitlebarHeight,
-        "Titlebar height",
-        "Set zero to disable the titlebar.",
+        "Titlebar height (px)",
+        "Use 0 to hide the titlebar.",
         config.theme.titlebar_height,
         0,
         128,
@@ -1282,8 +1235,8 @@ fn build_appearance_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &geometry,
         state,
         SettingKey::TitlePadding,
-        "Title padding",
-        "Horizontal inset around the title text.",
+        "Title padding (px)",
+        "",
         config.theme.title_padding,
         0,
         64,
@@ -1301,10 +1254,7 @@ fn build_appearance_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     add_alignment(&geometry, state, config.theme.title_alignment);
     page.append(&geometry);
 
-    let palette = adw::PreferencesGroup::builder()
-        .title("State palette")
-        .description("A compact palette keeps focus and urgency legible without turning the frame into decoration for its own sake.")
-        .build();
+    let palette = adw::PreferencesGroup::new();
     for (key, title, color) in [
         (
             SettingKey::ActiveBorder,
@@ -1360,22 +1310,19 @@ fn build_appearance_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     ] {
         add_color(&palette, state, key, title, color);
     }
-    page.append(&palette);
+    add_details(&page, "Window colors", &palette);
     page
 }
 
 fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     let page = page_box();
-    let panel = adw::PreferencesGroup::builder()
-        .title("Panel")
-        .description("A standalone Tint2-inspired desktop panel. Nobox remains usable if the panel is disabled or unavailable.")
-        .build();
+    let panel = adw::PreferencesGroup::builder().title("Panel").build();
     add_switch(
         &panel,
         state,
         SettingKey::PanelEnabled,
-        "Enable the panel",
-        "Start nobox-panel with the desktop session.",
+        "Show panel",
+        "",
         config.panel.enabled,
     );
     add_panel_position(&panel, state, config.panel.position);
@@ -1383,8 +1330,8 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &panel,
         state,
         SettingKey::PanelHeight,
-        "Panel height",
-        "Reserved edge height in pixels.",
+        "Height (px)",
+        "",
         config.panel.height,
         20,
         96,
@@ -1392,40 +1339,14 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     );
     page.append(&panel);
 
-    let layout = adw::PreferencesGroup::builder()
-        .title("Layout")
-        .description("Components are arranged from left to right. Spacer expands to place later components at the far edge.")
-        .build();
-    let item_text = config
-        .panel
-        .items
-        .iter()
-        .map(|item| item.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    add_text(
-        &layout,
-        state,
-        "Component order",
-        "Use launchers, workspaces, tasks, spacer, and clock once each.",
-        &item_text,
-        |text| {
-            SettingValue::TextList(
-                text.split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            )
-        },
-        SettingKey::PanelItems,
-    );
+    let layout = adw::PreferencesGroup::new();
+    panel_components::add_panel_components(&page, state, &config.panel);
     add_spin(
         &layout,
         state,
         SettingKey::PanelPadding,
-        "Outer padding",
-        "Space between the screen edge and panel content.",
+        "Outer padding (px)",
+        "",
         config.panel.padding,
         0,
         48,
@@ -1435,50 +1356,23 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &layout,
         state,
         SettingKey::PanelSpacing,
-        "Item spacing",
-        "Gap between neighboring components and buttons.",
+        "Item spacing (px)",
+        "",
         config.panel.spacing,
         0,
         32,
         1,
     );
-    add_switch(
-        &layout,
-        state,
-        SettingKey::PanelShowWorkspaces,
-        "Workspace buttons",
-        "Switch directly between configured workspaces.",
-        config.panel.show_workspaces,
-    );
-    add_switch(
-        &layout,
-        state,
-        SettingKey::PanelShowTasks,
-        "Task buttons",
-        "Show windows from the current workspace.",
-        config.panel.show_tasks,
-    );
-    add_switch(
-        &layout,
-        state,
-        SettingKey::PanelShowClock,
-        "Clock",
-        "Show local time at the trailing edge.",
-        config.panel.show_clock,
-    );
-    page.append(&layout);
+    add_details(&page, "Panel spacing", &layout);
 
-    let tasks = adw::PreferencesGroup::builder()
-        .title("Tasks")
-        .description("Left click activates a task or minimizes the active one. Right click closes it; the wheel cycles tasks.")
-        .build();
+    let tasks = adw::PreferencesGroup::builder().title("Tasks").build();
     add_panel_task_scope(&tasks, state, config.panel.task_scope);
     add_spin(
         &tasks,
         state,
         SettingKey::PanelTaskMaxWidth,
-        "Maximum task width",
-        "Long labels are clipped when a button reaches this width.",
+        "Maximum button width (px)",
+        "",
         config.panel.task_max_width,
         80,
         512,
@@ -1491,7 +1385,7 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &clock,
         state,
         "Time format",
-        "strftime format, for example %H:%M or %a %d %b, %H:%M.",
+        "For example, %H:%M for 24-hour time or %I:%M %p for 12-hour time.",
         &config.panel.clock_format,
         |text| SettingValue::Text(text.to_owned()),
         SettingKey::PanelClockFormat,
@@ -1500,7 +1394,7 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
 
     add_panel_launcher_editor(&page, state, &config.panel.launchers);
 
-    let colors = adw::PreferencesGroup::builder().title("Colors").build();
+    let colors = adw::PreferencesGroup::new();
     add_color(
         &colors,
         state,
@@ -1529,15 +1423,14 @@ fn build_panel_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         "Urgent task",
         config.panel.urgent_background,
     );
-    page.append(&colors);
+    add_details(&page, "Panel colors", &colors);
     page
 }
 
 fn add_panel_task_scope(group: &adw::PreferencesGroup, state: &Rc<UiState>, scope: PanelTaskScope) {
-    let options = gtk::StringList::new(&["Current workspace", "All workspaces"]);
+    let options = gtk::StringList::new(&["Current desktop", "All desktops"]);
     let row = adw::ComboRow::builder()
-        .title("Task list scope")
-        .subtitle("Choose whether tasks follow the current workspace.")
+        .title("Show windows from")
         .model(&options)
         .selected(match scope {
             PanelTaskScope::CurrentWorkspace => 0,
@@ -1563,25 +1456,13 @@ fn add_panel_task_scope(group: &adw::PreferencesGroup, state: &Rc<UiState>, scop
 fn add_panel_launcher_editor(page: &gtk::Box, state: &Rc<UiState>, configured: &[String]) {
     let catalog = ApplicationCatalog::discover();
     let application_count = catalog.application_count();
-    let skipped_files = catalog.skipped_files();
     let unknown = configured
         .iter()
         .filter(|desktop_id| catalog.find(desktop_id).is_none())
         .cloned()
         .collect::<Vec<_>>();
     let launchers = Rc::new(RefCell::new(configured.to_vec()));
-    let group = adw::PreferencesGroup::builder()
-        .title("Application launchers")
-        .description(if skipped_files == 0 {
-            format!(
-                "Choose from {application_count} valid installed applications. New selections are appended to the launcher order."
-            )
-        } else {
-            format!(
-                "Choose from {application_count} valid installed applications; {skipped_files} hidden, unavailable, or invalid entries were omitted."
-            )
-        })
-        .build();
+    let group = adw::PreferencesGroup::new();
 
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for application in catalog.into_applications() {
@@ -1613,10 +1494,7 @@ fn add_panel_launcher_editor(page: &gtk::Box, state: &Rc<UiState>, configured: &
         .placeholder_text("Name or desktop ID")
         .hexpand(true)
         .build();
-    let search_row = adw::ActionRow::builder()
-        .title("Search installed applications")
-        .subtitle("Matches localized names, categories, and desktop IDs.")
-        .build();
+    let search_row = adw::ActionRow::builder().title("Find apps").build();
     search_row.add_suffix(&search);
     search_row.set_activatable_widget(Some(&search));
     group.add(&search_row);
@@ -1632,24 +1510,23 @@ fn add_panel_launcher_editor(page: &gtk::Box, state: &Rc<UiState>, configured: &
     if application_count == 0 {
         group.add(
             &adw::ActionRow::builder()
-                .title("No launchable applications found")
-                .subtitle("The bounded XDG scan found no visible, valid application entries.")
+                .title("No installed apps found")
                 .build(),
         );
     } else {
         group.add(
             &gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
-                .min_content_height(280)
-                .max_content_height(400)
+                .min_content_height(160)
+                .max_content_height(280)
                 .propagate_natural_height(true)
                 .has_frame(true)
                 .child(&list)
                 .build(),
         );
     }
-    add_unknown_entries(&group, "Configured but currently unavailable", &unknown);
-    page.append(&group);
+    add_unknown_entries(&group, "Unavailable launchers", &unknown);
+    add_details(page, "App launchers", &group);
 }
 
 fn panel_launcher_factory(
@@ -1806,7 +1683,6 @@ fn add_panel_position(group: &adw::PreferencesGroup, state: &Rc<UiState>, positi
     };
     let row = adw::ComboRow::builder()
         .title("Position")
-        .subtitle("Screen edge occupied by the panel.")
         .model(&options)
         .selected(selected)
         .build();
@@ -1829,20 +1705,13 @@ fn add_panel_position(group: &adw::PreferencesGroup, state: &Rc<UiState>, positi
 /// The agent seat: whether one exists, how it behaves, and who holds a grant.
 fn build_agent_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     let page = page_box();
-    let seat = adw::PreferencesGroup::builder()
-        .title("Agent seat")
-        .description(
-            "Lets an AI agent harness observe and act on this desktop through the window \
-             manager, with capabilities you grant. Nothing is exposed until you enable this, \
-             and a harness holds only what a grant below names.",
-        )
-        .build();
+    let seat = adw::PreferencesGroup::builder().title("Access").build();
     add_switch(
         &seat,
         state,
         SettingKey::AgentEnabled,
-        "Offer an agent seat",
-        "Listen for agent companions on a private socket.",
+        "Enable agent access",
+        "Companions need permission to observe or control your desktop.",
         config.agent.enabled,
     );
     add_agent_policy(&seat, state, config.agent.policy);
@@ -1850,8 +1719,8 @@ fn build_agent_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         &seat,
         state,
         SettingKey::AgentSuppressionMs,
-        "Your input wins for",
-        "Milliseconds after you type or click during which agent input is refused.",
+        "Pause agent input (ms)",
+        "After you type or click.",
         config.agent.suppression_ms,
         0,
         60_000,
@@ -1860,34 +1729,26 @@ fn build_agent_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     add_text(
         &seat,
         state,
-        "Kill chord",
-        "Freezes every agent session at once, and resumes them when pressed again.",
+        "Pause or resume all agents",
+        "",
         &config.agent.kill_chord.to_string(),
         |text| SettingValue::Text(text.to_owned()),
         SettingKey::AgentKillChord,
     );
     page.append(&seat);
 
-    add_agent_launch_editor(&page, state, &config.agent.launch);
-
     let grants = adw::PreferencesGroup::builder()
-        .title("Granted companions")
-        .description(
-            "A grant binds to a program's path, never to a name it gives for itself. Remove \
-             one to take its capabilities back; running sessions lose them at the next \
-             reconfigure.",
-        )
+        .title("Companion permissions")
+        .description("Removing a grant revokes access when you apply changes.")
         .build();
     let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
     populate_grants(&grants, state, &rows);
     page.append(&grants);
+    add_agent_launch_editor(&page, state, &config.agent.launch);
 
     let privacy = adw::PreferencesGroup::builder()
-        .title("Windows kept private")
-        .description(
-            "Application rules can hide a window from agents entirely, or keep its title \
-             private. Edit them under Advanced TOML with agent_visibility.",
-        )
+        .title("Window privacy")
+        .description("Set agent_visibility in the config file to hide windows or their titles.")
         .build();
     let hidden: Vec<String> = config
         .applications
@@ -1910,8 +1771,7 @@ fn build_agent_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
     if hidden.is_empty() {
         privacy.add(
             &adw::ActionRow::builder()
-                .title("No windows are hidden from agents")
-                .subtitle("Every window a grant covers can be seen by a session holding it.")
+                .title("No window privacy rules")
                 .build(),
         );
     } else {
@@ -1926,39 +1786,28 @@ fn build_agent_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
 fn add_agent_launch_editor(page: &gtk::Box, state: &Rc<UiState>, launch: &AgentLaunchConfig) {
     let launch_state = Rc::new(RefCell::new(launch.clone()));
     let policy = adw::PreferencesGroup::builder()
-        .title("Application launching")
-        .description(format!(
-            "A companion still needs the launch capability. This policy independently limits \
-             which installed applications a granted companion may request. Each selection list \
-             is bounded to {MAX_LAUNCH_ENTRIES} entries."
-        ))
+        .title("App launching")
+        .description("Only companions with launch permission can start apps.")
         .build();
-    let modes = gtk::StringList::new(&[
-        "Allow no applications",
-        "Allow selected applications",
-        "Allow all installed except selected",
-    ]);
+    let modes = gtk::StringList::new(&["None", "Selected apps only", "All except selected apps"]);
     let mode = adw::ComboRow::builder()
-        .title("Applications agents may launch")
-        .subtitle("The default is closed; changing this list never grants a companion access.")
+        .title("Apps agents may start")
         .model(&modes)
         .selected(launch_policy_index(launch.policy))
         .build();
     policy.add(&mode);
 
     let user_entries = adw::SwitchRow::builder()
-        .title("Permit user-installed applications")
-        .subtitle(
-            "Off by default because entries in your writable applications directory run code. \
-             Selected entries stay configured while this is off, but cannot launch.",
-        )
+        .title("Allow user-installed apps")
+        .subtitle("Allows launchers from your writable applications directory.")
         .active(launch.user_entries)
+        .build();
+    mode.bind_property("selected", &user_entries, "visible")
+        .transform_to(|_, selected: u32| Some(selected != 0))
+        .sync_create()
         .build();
     policy.add(&user_entries);
 
-    let meaning = adw::ActionRow::new();
-    set_launch_meaning(&meaning, launch.policy);
-    policy.add(&meaning);
     page.append(&policy);
 
     let picker = Rc::new(ApplicationPicker::new(state, Rc::clone(&launch_state)));
@@ -1967,7 +1816,6 @@ fn add_agent_launch_editor(page: &gtk::Box, state: &Rc<UiState>, launch: &AgentL
 
     let state_mode = Rc::clone(state);
     let launch_mode = Rc::clone(&launch_state);
-    let meaning_mode = meaning.clone();
     let picker_changed = Rc::clone(&picker);
     mode.connect_selected_notify(move |row| {
         let Some(selected) = launch_policy_from_index(row.selected()) else {
@@ -1984,7 +1832,6 @@ fn add_agent_launch_editor(page: &gtk::Box, state: &Rc<UiState>, launch: &AgentL
             return;
         };
         *launch_mode.borrow_mut() = updated;
-        set_launch_meaning(&meaning_mode, selected);
         picker_changed.set_policy(selected);
     });
 
@@ -2013,7 +1860,6 @@ fn populate_application_picker(
 ) -> (gtk::ListView, gtk::NoSelection) {
     let catalog = ApplicationCatalog::discover();
     let application_count = catalog.application_count();
-    let skipped_files = catalog.skipped_files();
     let launch = launch_state.borrow();
     let unknown_allow = unknown_entries(&launch.allow, &catalog);
     let unknown_deny = unknown_entries(&launch.deny, &catalog);
@@ -2042,26 +1888,11 @@ fn populate_application_picker(
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
     list.set_single_click_activate(false);
 
-    let description = if skipped_files == 0 {
-        format!(
-            "{application_count} valid, visible XDG applications. Rows are created only while visible."
-        )
-    } else {
-        format!(
-            "{application_count} valid, visible XDG applications; {skipped_files} hidden, \
-             unavailable, or invalid entries omitted. Rows are created only while visible."
-        )
-    };
-    group.set_description(Some(&description));
-
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Name or desktop ID")
         .hexpand(true)
         .build();
-    let search_row = adw::ActionRow::builder()
-        .title("Search")
-        .subtitle("Matches localized application names, categories, and desktop IDs.")
-        .build();
+    let search_row = adw::ActionRow::builder().title("Search").build();
     search_row.add_suffix(&search);
     search_row.set_activatable_widget(Some(&search));
     group.add(&search_row);
@@ -2086,7 +1917,6 @@ fn populate_application_picker(
     let categories = gtk::StringList::new(&category_titles);
     let category = adw::ComboRow::builder()
         .title("Category")
-        .subtitle("Catalog order remains stable inside each category.")
         .model(&categories)
         .build();
     group.add(&category);
@@ -2100,18 +1930,14 @@ fn populate_application_picker(
     if application_count == 0 {
         group.add(
             &adw::ActionRow::builder()
-                .title("No launchable applications found")
-                .subtitle(
-                    "The bounded XDG scan found no visible, valid Application entries whose \
-                     executables are available.",
-                )
+                .title("No installed apps found")
                 .build(),
         );
     } else {
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(360)
-            .max_content_height(440)
+            .min_content_height(180)
+            .max_content_height(280)
             .propagate_natural_height(true)
             .has_frame(true)
             .child(&list)
@@ -2286,25 +2112,6 @@ fn apply_agent_launch_edit(
     }
 }
 
-fn set_launch_meaning(row: &adw::ActionRow, policy: LaunchPolicy) {
-    let (title, subtitle) = match policy {
-        LaunchPolicy::Deny => (
-            "No application can be launched",
-            "The catalog is hidden because there is no active selection list.",
-        ),
-        LaunchPolicy::AllowListed => (
-            "Checked applications are allowed",
-            "Everything else is refused, including newly installed applications.",
-        ),
-        LaunchPolicy::AllowInstalled => (
-            "Checked applications are blocked",
-            "Newly installed applications are allowed unless checked here.",
-        ),
-    };
-    row.set_title(title);
-    row.set_subtitle(subtitle);
-}
-
 fn launch_policy_index(policy: LaunchPolicy) -> u32 {
     match policy {
         LaunchPolicy::Deny => 0,
@@ -2380,11 +2187,7 @@ fn populate_grants(
     };
     if config.agent.grants.is_empty() {
         let row = adw::ActionRow::builder()
-            .title("No companion holds a grant")
-            .subtitle(
-                "With \"Ask\" selected above, the next companion that connects raises a \
-                 dialog you can answer.",
-            )
+            .title("No saved permissions")
             .build();
         group.add(&row);
         rows.borrow_mut().push(row.upcast());
@@ -2452,8 +2255,7 @@ fn add_agent_policy(group: &adw::PreferencesGroup, state: &Rc<UiState>, policy: 
         AgentPolicy::Ask => 1,
     };
     let row = adw::ComboRow::builder()
-        .title("Companions with no grant")
-        .subtitle("Refuse them outright, or ask you with a dialog the window manager draws.")
+        .title("New companion requests")
         .model(&options)
         .selected(selected)
         .build();
@@ -2474,24 +2276,13 @@ fn add_agent_policy(group: &adw::PreferencesGroup, state: &Rc<UiState>, policy: 
 }
 
 fn build_advanced_page(state: &Rc<UiState>) -> gtk::Box {
-    let page = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(20)
-        .margin_end(24)
-        .margin_bottom(24)
-        .margin_start(24)
-        .build();
+    let page = page_box();
     let heading = gtk::Label::builder()
-        .label("Complete TOML")
-        .xalign(0.0)
-        .css_classes(["title-2"])
-        .build();
-    let description = gtk::Label::builder()
-        .label("Bindings, menus, application rules, and every friendly setting live in this same document. Save validates the entire model before replacing the file.")
-        .xalign(0.0)
+        .label(state.path.to_string_lossy())
+        .selectable(true)
         .wrap(true)
-        .css_classes(["dim-label"])
+        .xalign(0.0)
+        .css_classes(["heading"])
         .build();
     let text = gtk::TextView::builder()
         .buffer(&state.source)
@@ -2509,7 +2300,6 @@ fn build_advanced_page(state: &Rc<UiState>) -> gtk::Box {
         .child(&text)
         .build();
     page.append(&heading);
-    page.append(&description);
     page.append(&scrolled);
     page
 }
@@ -2579,7 +2369,7 @@ fn add_text(
         .build();
     let entry = gtk::Entry::builder()
         .text(current)
-        .width_chars(24)
+        .width_chars(16)
         .valign(gtk::Align::Center)
         .build();
     row.add_suffix(&entry);
@@ -2601,7 +2391,6 @@ fn add_alignment(group: &adw::PreferencesGroup, state: &Rc<UiState>, alignment: 
     };
     let row = adw::ComboRow::builder()
         .title("Title alignment")
-        .subtitle("Position within the space left by window buttons.")
         .model(&options)
         .selected(selected)
         .build();
@@ -2741,10 +2530,7 @@ fn save(state: &Rc<UiState>) -> Result<(), nobox_config::ConfigDocumentError> {
         Ok(backend) => {
             show_status(
                 state,
-                &format!(
-                    "Saved. Asked the running {} session to apply the changes.",
-                    backend
-                ),
+                &format!("Saved. Reload requested for the {} session.", backend),
                 true,
             );
         }
@@ -2786,6 +2572,8 @@ fn buffer_text(buffer: &gtk::TextBuffer) -> String {
 }
 
 fn show_status(state: &UiState, message: &str, success: bool) {
+    state.status.set_tooltip_text(None);
+    state.status.set_visible(true);
     state.status.set_label(message);
     state.status.remove_css_class("error");
     state.status.remove_css_class("success");
@@ -2797,6 +2585,8 @@ fn show_status(state: &UiState, message: &str, success: bool) {
 }
 
 fn show_error(state: &UiState, message: &str) {
+    state.status.set_tooltip_text(None);
+    state.status.set_visible(true);
     state.status.set_label(&format!("Not saved: {message}"));
     state.status.remove_css_class("dim-label");
     state.status.remove_css_class("success");
@@ -2805,9 +2595,12 @@ fn show_error(state: &UiState, message: &str) {
 }
 
 fn show_saved_not_applied(state: &UiState, message: &str) {
-    state.status.set_label(&format!(
-        "Saved, but not applied: {message}. Start nobox or use Reconfigure."
-    ));
+    state.status.set_tooltip_text(None);
+    state.status.set_visible(true);
+    state
+        .status
+        .set_label("Saved. Start Nobox or choose Reconfigure to apply changes.");
+    state.status.set_tooltip_text(Some(message));
     state.status.remove_css_class("dim-label");
     state.status.remove_css_class("success");
     state.status.remove_css_class("error");

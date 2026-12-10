@@ -89,10 +89,11 @@ use x11rb::{
             ClientMessageEvent, ClipOrdering, Colormap, ColormapNotifyEvent, ConfigWindow,
             ConfigureNotifyEvent, ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt as _,
             CreateGCAux, CreateWindowAux, Cursor, EnterNotifyEvent, EventMask, FocusInEvent, Font,
-            Gcontext, Grab, GrabMode, GrabStatus, InputFocus, KeyPressEvent, KeyReleaseEvent,
-            LeaveNotifyEvent, MapState, ModMask, MotionNotifyEvent, NotifyDetail, NotifyMode,
-            QueryFontReply, Rectangle, SELECTION_NOTIFY_EVENT, Segment, SelectionNotifyEvent,
-            SelectionRequestEvent, SetMode, StackMode, UnmapNotifyEvent, Window, WindowClass,
+            Gcontext, GetWindowAttributesReply, Grab, GrabMode, GrabStatus, InputFocus,
+            KeyPressEvent, KeyReleaseEvent, LeaveNotifyEvent, MapState, ModMask, MotionNotifyEvent,
+            NotifyDetail, NotifyMode, Property, QueryFontReply, Rectangle, SELECTION_NOTIFY_EVENT,
+            Segment, SelectionNotifyEvent, SelectionRequestEvent, SetMode, StackMode,
+            UnmapNotifyEvent, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -1268,6 +1269,11 @@ pub struct WindowManager {
     frame_sync: std::cell::RefCell<BTreeMap<ClientId, FrameSyncState>>,
     published_client_list: std::cell::RefCell<Option<Vec<u32>>>,
     published_client_stacking: std::cell::RefCell<Option<Vec<u32>>>,
+    client_hints: BTreeMap<ClientId, ClientHintsProtocols>,
+    client_wm_states: std::cell::RefCell<BTreeMap<ClientId, Vec<u32>>>,
+    expected_wm_state_notifies: std::cell::RefCell<BTreeMap<ClientId, u32>>,
+    published_allowed_actions: std::cell::RefCell<BTreeMap<ClientId, u16>>,
+    expected_allowed_actions_notifies: std::cell::RefCell<BTreeMap<ClientId, u32>>,
     frame_parts: BTreeMap<Window, FramePart>,
     hovered_frame_button: Option<Window>,
     pressed_frame_button: Option<Window>,
@@ -2074,6 +2080,11 @@ impl WindowManager {
             frame_sync: std::cell::RefCell::new(BTreeMap::new()),
             published_client_list: std::cell::RefCell::new(None),
             published_client_stacking: std::cell::RefCell::new(None),
+            client_hints: BTreeMap::new(),
+            client_wm_states: std::cell::RefCell::new(BTreeMap::new()),
+            expected_wm_state_notifies: std::cell::RefCell::new(BTreeMap::new()),
+            published_allowed_actions: std::cell::RefCell::new(BTreeMap::new()),
+            expected_allowed_actions_notifies: std::cell::RefCell::new(BTreeMap::new()),
             frame_parts: BTreeMap::new(),
             hovered_frame_button: None,
             pressed_frame_button: None,
@@ -7244,9 +7255,7 @@ impl WindowManager {
             return Ok(false);
         };
         let mut pairs: Vec<u32> = values.collect();
-        // `usize::is_multiple_of` is newer than the workspace's Rust 1.87 MSRV.
-        #[allow(clippy::manual_is_multiple_of)]
-        if pairs.len() % 2 != 0 {
+        if !pairs.len().is_multiple_of(2) {
             return Ok(false);
         }
         for pair in pairs.chunks_exact_mut(2) {
@@ -7810,10 +7819,34 @@ impl WindowManager {
         Ok(())
     }
 
-    fn refresh_client_opacity(&self, window: Window) -> Result<(), X11Error> {
+    fn apply_client_opacity(
+        &self,
+        window: Window,
+        opacity: Option<u32>,
+        delete_when_absent: bool,
+    ) -> Result<(), X11Error> {
         let Some(frame) = self.frames.get(&client_id(window)) else {
             return Ok(());
         };
+        if let Some(opacity) = opacity {
+            self.connection.change_property32(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                frame.window,
+                self.atoms._NET_WM_WINDOW_OPACITY,
+                AtomEnum::CARDINAL,
+                &[opacity],
+            )?;
+        } else if delete_when_absent {
+            self.connection
+                .delete_property(frame.window, self.atoms._NET_WM_WINDOW_OPACITY)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_client_opacity(&self, window: Window) -> Result<(), X11Error> {
+        if !self.frames.contains_key(&client_id(window)) {
+            return Ok(());
+        }
         let opacity = self
             .connection
             .get_property(
@@ -7827,19 +7860,7 @@ impl WindowManager {
             .reply()?
             .value32()
             .and_then(|mut values| values.next());
-        if let Some(opacity) = opacity {
-            self.connection.change_property32(
-                x11rb::protocol::xproto::PropMode::REPLACE,
-                frame.window,
-                self.atoms._NET_WM_WINDOW_OPACITY,
-                AtomEnum::CARDINAL,
-                &[opacity],
-            )?;
-        } else {
-            self.connection
-                .delete_property(frame.window, self.atoms._NET_WM_WINDOW_OPACITY)?;
-        }
-        Ok(())
+        self.apply_client_opacity(window, opacity, true)
     }
 
     fn read_title(&self, window: Window) -> Result<String, X11Error> {
@@ -7917,28 +7938,26 @@ impl WindowManager {
         Ok(())
     }
 
-    fn read_client_colormaps(&self, window: Window) -> Result<Vec<ClientColormapWindow>, X11Error> {
-        let reply = self
-            .connection
-            .get_property(
-                false,
-                window,
-                self.atoms.WM_COLORMAP_WINDOWS,
-                AtomEnum::WINDOW,
-                0,
-                u32::try_from(MAX_CLIENT_COLORMAP_WINDOWS).expect("small colormap window limit"),
-            )?
-            .reply()?;
-        let listed = if reply.type_ == u32::from(AtomEnum::WINDOW) && reply.format == 32 {
-            reply
-                .value32()
-                .map_or_else(Vec::new, |windows| windows.collect())
-        } else {
-            Vec::new()
-        };
-        let windows = prioritized_colormap_windows(window, &listed);
+    fn resolve_client_colormaps(
+        &self,
+        window: Window,
+        listed: &[Window],
+        known_window_colormap: Option<(Window, Colormap)>,
+    ) -> Result<Vec<ClientColormapWindow>, X11Error> {
+        let windows = prioritized_colormap_windows(window, listed);
         let mut colormaps = Vec::with_capacity(windows.len());
         for watched in windows {
+            if watched == window
+                && let Some((root, colormap)) = known_window_colormap
+            {
+                if root == self.root {
+                    colormaps.push(ClientColormapWindow {
+                        window: watched,
+                        colormap,
+                    });
+                }
+                continue;
+            }
             let geometry = match self.connection.get_geometry(watched)?.reply() {
                 Ok(geometry) => geometry,
                 Err(ReplyError::X11Error(error))
@@ -7967,8 +7986,30 @@ impl WindowManager {
         Ok(colormaps)
     }
 
+    fn read_client_colormaps(&self, window: Window) -> Result<Vec<ClientColormapWindow>, X11Error> {
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                window,
+                self.atoms.WM_COLORMAP_WINDOWS,
+                AtomEnum::WINDOW,
+                0,
+                u32::try_from(MAX_CLIENT_COLORMAP_WINDOWS).expect("small colormap window limit"),
+            )?
+            .reply()?;
+        let listed = if reply.type_ == u32::from(AtomEnum::WINDOW) && reply.format == 32 {
+            reply
+                .value32()
+                .map_or_else(Vec::new, |windows| windows.collect())
+        } else {
+            Vec::new()
+        };
+        self.resolve_client_colormaps(window, &listed, None)
+    }
+
     fn set_colormap_watch(&self, window: Window, watch: bool) -> Result<bool, X11Error> {
-        if !watch && self.clients.contains(client_id(window)) {
+        if self.clients.contains(client_id(window)) {
             return Ok(true);
         }
         let attributes = match self.connection.get_window_attributes(window)?.reply() {
@@ -8022,9 +8063,12 @@ impl WindowManager {
         Ok(())
     }
 
-    fn refresh_client_colormaps(&mut self, window: Window) -> Result<(), X11Error> {
+    fn apply_client_colormaps(
+        &mut self,
+        window: Window,
+        colormaps: Vec<ClientColormapWindow>,
+    ) -> Result<(), X11Error> {
         let id = client_id(window);
-        let colormaps = self.read_client_colormaps(window)?;
         let previous = self
             .client_colormaps
             .get(&id)
@@ -8047,6 +8091,11 @@ impl WindowManager {
             self.sync_colormap_focus()?;
         }
         Ok(())
+    }
+
+    fn refresh_client_colormaps(&mut self, window: Window) -> Result<(), X11Error> {
+        let colormaps = self.read_client_colormaps(window)?;
+        self.apply_client_colormaps(window, colormaps)
     }
 
     fn remove_client_colormaps(&mut self, id: ClientId) -> Result<(), X11Error> {
@@ -8136,17 +8185,17 @@ impl WindowManager {
         Ok(())
     }
 
-    fn refresh_sync_counter(&mut self, window: Window) -> Result<(), X11Error> {
-        let id = client_id(window);
+    fn apply_sync_counter(
+        &mut self,
+        id: ClientId,
+        supports_sync_request: bool,
+        counter: Option<Counter>,
+    ) -> Result<(), X11Error> {
         self.sync_counters.remove(&id);
-        if self.sync_version.is_none()
-            || !self.supports_protocol(window, self.atoms._NET_WM_SYNC_REQUEST)?
-        {
+        if self.sync_version.is_none() || !supports_sync_request {
             return Ok(());
         }
-        let Some(counter) =
-            self.read_cardinal_property(window, self.atoms._NET_WM_SYNC_REQUEST_COUNTER)?
-        else {
+        let Some(counter) = counter else {
             return Ok(());
         };
         if counter == NONE
@@ -8160,6 +8209,30 @@ impl WindowManager {
         }
         self.sync_counters.insert(id, counter);
         Ok(())
+    }
+
+    fn refresh_client_protocols(&mut self, window: Window) -> Result<(), X11Error> {
+        let id = client_id(window);
+        let protocols = self.read_atom_list(window, self.atoms.WM_PROTOCOLS)?;
+        let entry = self.client_hints.entry(id).or_default();
+        entry.update_protocols(&protocols, &self.atoms);
+        Ok(())
+    }
+
+    fn refresh_sync_counter(&mut self, window: Window) -> Result<(), X11Error> {
+        let id = client_id(window);
+        let supports_sync_request = if let Some(hints) = self.client_hints.get(&id) {
+            hints.supports_sync_request
+        } else {
+            self.supports_protocol(window, self.atoms._NET_WM_SYNC_REQUEST)?
+        };
+        if self.sync_version.is_none() || !supports_sync_request {
+            self.sync_counters.remove(&id);
+            return Ok(());
+        }
+        let counter =
+            self.read_cardinal_property(window, self.atoms._NET_WM_SYNC_REQUEST_COUNTER)?;
+        self.apply_sync_counter(id, true, counter)
     }
 
     fn record_user_time(&mut self, timestamp: u32) {
@@ -8454,9 +8527,9 @@ impl WindowManager {
         Ok(parse_client_icon(words, PREFERRED_CLIENT_ICON_SIZE))
     }
 
-    fn refresh_client_icon(&mut self, window: Window) -> Result<(), X11Error> {
+    fn apply_client_icon(&mut self, window: Window, icon: Option<ClientIcon>) {
         let id = client_id(window);
-        match self.read_client_icon(window)? {
+        match icon {
             Some(icon) => {
                 debug!(
                     window = format_args!("{window:#x}"),
@@ -8475,6 +8548,11 @@ impl WindowManager {
                 );
             }
         }
+    }
+
+    fn refresh_client_icon(&mut self, window: Window) -> Result<(), X11Error> {
+        let icon = self.read_client_icon(window)?;
+        self.apply_client_icon(window, icon);
         Ok(())
     }
 
@@ -8992,36 +9070,6 @@ impl WindowManager {
         Ok(())
     }
 
-    fn initialize_client_shape(&mut self, window: Window) -> Result<(), X11Error> {
-        let Some(version) = self.shape_version else {
-            return Ok(());
-        };
-        self.connection.shape_select_input(window, true)?;
-        let id = client_id(window);
-        let extents = self.connection.shape_query_extents(window)?.reply()?;
-        self.refresh_client_shape(window, SK::BOUNDING, extents.bounding_shaped)?;
-
-        if shape_version_at_least(version, (1, 1)) {
-            let geometry = self.clients.get(id).map(|client| client.geometry);
-            let rectangles = self
-                .connection
-                .shape_get_rectangles(window, SK::INPUT)?
-                .reply()?
-                .rectangles;
-            let input_shaped = !geometry.is_some_and(|geometry| {
-                rectangles.as_slice().first().is_some_and(|rectangle| {
-                    rectangles.len() == 1
-                        && rectangle.x == 0
-                        && rectangle.y == 0
-                        && rectangle.width == x_dimension(geometry.width)
-                        && rectangle.height == x_dimension(geometry.height)
-                })
-            });
-            self.refresh_client_shape(window, SK::INPUT, input_shaped)?;
-        }
-        Ok(())
-    }
-
     fn refresh_client_shape(
         &mut self,
         window: Window,
@@ -9204,7 +9252,13 @@ impl WindowManager {
     fn read_initial_client_metadata(
         &self,
         window: Window,
+        preloaded_attributes: Option<GetWindowAttributesReply>,
     ) -> Result<InitialClientMetadata, X11Error> {
+        let attributes_cookie = if preloaded_attributes.is_none() {
+            Some(self.connection.get_window_attributes(window)?)
+        } else {
+            None
+        };
         let geometry = self.connection.get_geometry(window)?;
         let wm_hints = WmHints::get(&self.connection, window)?;
         let normal_hints = WmSizeHints::get_normal_hints(&self.connection, window)?;
@@ -9328,7 +9382,84 @@ impl WindowManager {
             0,
             1024,
         )?;
+        let protocols = self.connection.get_property(
+            false,
+            window,
+            self.atoms.WM_PROTOCOLS,
+            AtomEnum::ATOM,
+            0,
+            u32::MAX,
+        )?;
+        let opacity = self.connection.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_WINDOW_OPACITY,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )?;
+        let colormap_windows = self.connection.get_property(
+            false,
+            window,
+            self.atoms.WM_COLORMAP_WINDOWS,
+            AtomEnum::WINDOW,
+            0,
+            u32::try_from(MAX_CLIENT_COLORMAP_WINDOWS).expect("small colormap window limit"),
+        )?;
+        let sync_counter = if self.sync_version.is_some() {
+            Some(self.connection.get_property(
+                false,
+                window,
+                self.atoms._NET_WM_SYNC_REQUEST_COUNTER,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )?)
+        } else {
+            None
+        };
+        let icon = self.connection.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_ICON,
+            AtomEnum::CARDINAL,
+            0,
+            MAX_CLIENT_ICON_PROPERTY_VALUES,
+        )?;
+        let strut_partial = self.connection.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_STRUT_PARTIAL,
+            AtomEnum::CARDINAL,
+            0,
+            12,
+        )?;
+        let strut_legacy = self.connection.get_property(
+            false,
+            window,
+            self.atoms._NET_WM_STRUT,
+            AtomEnum::CARDINAL,
+            0,
+            4,
+        )?;
+        let shape_cookies = if let Some(version) = self.shape_version {
+            let extents = self.connection.shape_query_extents(window)?;
+            let input_rectangles = if shape_version_at_least(version, (1, 1)) {
+                Some(self.connection.shape_get_rectangles(window, SK::INPUT)?)
+            } else {
+                None
+            };
+            Some((extents, input_rectangles))
+        } else {
+            None
+        };
 
+        let attributes = match preloaded_attributes {
+            Some(attributes) => attributes,
+            None => attributes_cookie
+                .expect("attributes cookie requested when not preloaded")
+                .reply()?,
+        };
         let geometry = geometry.reply()?;
         let wm_hints = wm_hints.reply()?;
         let normal_hints = normal_hints.reply()?.unwrap_or_default();
@@ -9380,21 +9511,19 @@ impl WindowManager {
         } else {
             String::from_utf8_lossy(&modern_title.value).into_owned()
         };
+        let (group_name, group_class) = if relationships.group == Some(client_id(window)) {
+            (name.clone(), class.clone())
+        } else {
+            self.read_group_class(relationships.group.map(window_id))?
+        };
         let application = X11ApplicationIdentity {
             name,
             class,
-            group_name: String::new(),
-            group_class: String::new(),
+            group_name,
+            group_class,
             role: x11_text(&role_reply.value),
             title,
             kind: application_kind(role),
-        };
-        let (group_name, group_class) =
-            self.read_group_class(relationships.group.map(window_id))?;
-        let application = X11ApplicationIdentity {
-            group_name,
-            group_class,
-            ..application
         };
         debug!(
             window = format_args!("{window:#x}"),
@@ -9415,8 +9544,59 @@ impl WindowManager {
         {
             startup_id = self.read_startup_id(leader)?;
         }
+        let protocol_atoms = values32(&protocols.reply()?);
+        let mut hints = ClientHintsProtocols::from_wm_hints(wm_hints.as_ref());
+        hints.update_protocols(&protocol_atoms, &self.atoms);
+        let opacity = first_value32(&opacity.reply()?);
+        let colormap_reply = colormap_windows.reply()?;
+        let colormap_windows =
+            if colormap_reply.type_ == u32::from(AtomEnum::WINDOW) && colormap_reply.format == 32 {
+                colormap_reply
+                    .value32()
+                    .map_or_else(Vec::new, |windows| windows.collect())
+            } else {
+                Vec::new()
+            };
+        let sync_counter = match sync_counter {
+            Some(cookie) => first_value32(&cookie.reply()?),
+            None => None,
+        };
+        let icon_reply = icon.reply()?;
+        let icon = if icon_reply.format == 32 {
+            let words = icon_reply
+                .value
+                .chunks_exact(4)
+                .map(|word| u32::from_ne_bytes(word.try_into().expect("four-byte property word")));
+            parse_client_icon(words, PREFERRED_CLIENT_ICON_SIZE)
+        } else {
+            None
+        };
+        let strut_partial = values32(&strut_partial.reply()?);
+        let strut_legacy = values32(&strut_legacy.reply()?);
+        let strut = parse_strut_properties(&strut_partial, &strut_legacy, self.screen_geometry());
+        let (bounding_shaped, input_shaped) = match shape_cookies {
+            Some((extents, input_rectangles)) => {
+                let bounding_shaped = extents.reply()?.bounding_shaped;
+                let input_shaped = match input_rectangles {
+                    Some(cookie) => {
+                        let rectangles = cookie.reply()?.rectangles;
+                        !is_default_input_shape(
+                            &rectangles,
+                            geometry.width,
+                            geometry.height,
+                            geometry.border_width,
+                        )
+                    }
+                    None => false,
+                };
+                (bounding_shaped, input_shaped)
+            }
+            None => (false, false),
+        };
 
         Ok(InitialClientMetadata {
+            attributes,
+            root: geometry.root,
             geometry: InitialGeometry {
                 x: geometry.x,
                 y: geometry.y,
@@ -9428,7 +9608,7 @@ impl WindowManager {
                 wm_hints.and_then(|hints| hints.initial_state),
                 Some(WmHintsState::Iconic)
             ),
-            urgent: wm_hints.is_some_and(|hints| hints.urgent),
+            hints,
             normal_hints: normal_hints_from_wm(normal_hints),
             relationships,
             user_time,
@@ -9441,17 +9621,17 @@ impl WindowManager {
             command,
             desktop,
             startup_id,
+            opacity,
+            colormap_windows,
+            sync_counter,
+            icon,
+            strut,
+            bounding_shaped,
+            input_shaped,
         })
     }
 
     fn manage(&mut self, window: Window, map: bool) -> Result<(), X11Error> {
-        let attributes = self.connection.get_window_attributes(window)?.reply()?;
-        if attributes.override_redirect {
-            if map {
-                self.connection.map_window(window)?;
-            }
-            return Ok(());
-        }
         if self.clients.contains(client_id(window)) {
             if map {
                 self.restore(window)?;
@@ -9466,8 +9646,24 @@ impl WindowManager {
             }
             return Ok(());
         }
+        let preloaded_attributes = if map {
+            None
+        } else {
+            let attributes = self.connection.get_window_attributes(window)?.reply()?;
+            if attributes.override_redirect {
+                return Ok(());
+            }
+            Some(attributes)
+        };
 
-        let metadata = self.read_initial_client_metadata(window)?;
+        let metadata = self.read_initial_client_metadata(window, preloaded_attributes)?;
+        let attributes = metadata.attributes;
+        if attributes.override_redirect {
+            if map {
+                self.connection.map_window(window)?;
+            }
+            return Ok(());
+        }
         let geometry = metadata.geometry;
         let mut initially_iconic = map && metadata.initially_iconic;
         let normal_hints = metadata.normal_hints;
@@ -9485,7 +9681,7 @@ impl WindowManager {
         let mut presentation = ClientPresentation {
             skip_taskbar: initial_states.contains(&self.atoms._NET_WM_STATE_SKIP_TASKBAR),
             skip_pager: initial_states.contains(&self.atoms._NET_WM_STATE_SKIP_PAGER),
-            urgent: metadata.urgent
+            urgent: metadata.hints.wm_urgent
                 || initial_states.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION),
         };
         let client_layer = client_layer_from_states(
@@ -9718,6 +9914,11 @@ impl WindowManager {
         {
             self.agent_launch_tokens.insert(id, token.clone());
         }
+        self.client_hints.insert(id, metadata.hints);
+        self.client_wm_states.get_mut().insert(id, initial_states);
+        self.expected_wm_state_notifies.get_mut().remove(&id);
+        self.published_allowed_actions.get_mut().remove(&id);
+        self.expected_allowed_actions_notifies.get_mut().remove(&id);
         self.register_agent_client(id);
         let frame = self.create_frame(
             window,
@@ -9728,7 +9929,7 @@ impl WindowManager {
         )?;
         self.frames.insert(id, frame);
         self.grab_client_mouse_bindings(id)?;
-        self.refresh_client_opacity(window)?;
+        self.apply_client_opacity(window, metadata.opacity, false)?;
         if restored.is_none() && (application.position.is_some() || application.size.is_some()) {
             let position = application.position.unwrap_or_default();
             let size = application.size.unwrap_or_default();
@@ -9750,28 +9951,39 @@ impl WindowManager {
                 },
             )?;
         }
-        self.initialize_client_shape(window)?;
+        if let Some(version) = self.shape_version {
+            self.connection.shape_select_input(window, true)?;
+            self.refresh_client_shape(window, SK::BOUNDING, metadata.bounding_shaped)?;
+            if shape_version_at_least(version, (1, 1)) {
+                self.refresh_client_shape(window, SK::INPUT, metadata.input_shaped)?;
+            }
+        }
         self.refresh_user_time_window_from(window, metadata.user_time_window)?;
-        self.refresh_client_colormaps(window)?;
-        self.refresh_sync_counter(window)?;
+        let colormaps = self.resolve_client_colormaps(
+            window,
+            &metadata.colormap_windows,
+            Some((metadata.root, attributes.colormap)),
+        )?;
+        self.apply_client_colormaps(window, colormaps)?;
+        self.apply_sync_counter(
+            id,
+            metadata.hints.supports_sync_request,
+            metadata.sync_counter,
+        )?;
         self.refresh_frame_colors(id)?;
         self.apply_title(window, initial_title)?;
-        self.refresh_client_icon(window)?;
-        self.refresh_strut(window)?;
+        self.apply_client_icon(window, metadata.icon);
+        self.apply_strut(window, metadata.strut)?;
         if initially_shaded && !initially_fullscreen {
             self.set_shaded(window, true)?;
         }
         self.publish_client_workspace(window, workspace)?;
-        self.sync_layer_state(window, initial_layer)?;
-        self.sync_boolean_state(
+        self.sync_initial_wm_states(
             window,
-            self.atoms._NET_WM_STATE_SKIP_TASKBAR,
+            initial_layer,
             presentation.skip_taskbar,
-        )?;
-        self.sync_boolean_state(
-            window,
-            self.atoms._NET_WM_STATE_SKIP_PAGER,
             presentation.skip_pager,
+            initially_iconic,
         )?;
         if initially_maximized_horizontal || initially_maximized_vertical {
             self.set_maximized(
@@ -9792,8 +10004,6 @@ impl WindowManager {
                 WM_STATE_NORMAL
             },
         )?;
-        self.sync_boolean_state(window, self.atoms._NET_WM_STATE_HIDDEN, initially_iconic)?;
-        self.sync_boolean_state(window, self.atoms._NET_WM_STATE_FOCUSED, false)?;
         if !initially_iconic && self.clients.is_visible(id) {
             self.map_frame(window, frame)?;
         }
@@ -9898,6 +10108,11 @@ impl WindowManager {
         let mut client_exists = withdrawn;
         self.expected_unmaps.remove(&window);
         self.frame_sync.get_mut().remove(&id);
+        self.client_hints.remove(&id);
+        self.client_wm_states.get_mut().remove(&id);
+        self.expected_wm_state_notifies.get_mut().remove(&id);
+        self.published_allowed_actions.get_mut().remove(&id);
+        self.expected_allowed_actions_notifies.get_mut().remove(&id);
         if let Some(frame) = self.frames.remove(&id) {
             self.frame_parts.remove(&frame.window);
             if let Some(minimize_button) = frame.minimize_button {
@@ -9995,7 +10210,13 @@ impl WindowManager {
             return Ok(());
         }
         if let Some(focused) = self.clients.focused() {
-            if !self.focus(window_id(focused), self.last_timestamp)? {
+            let target_alive = window_request_succeeded(
+                self.connection
+                    .get_window_attributes(window_id(focused))?
+                    .reply()
+                    .map(|_| ()),
+            )?;
+            if !target_alive || !self.focus(window_id(focused), self.last_timestamp)? {
                 self.clear_x_focus(self.last_timestamp)?;
             }
         } else {
@@ -10131,16 +10352,18 @@ impl WindowManager {
         let window = window_id(id);
 
         let shaded = self.clients.get(id).is_some_and(|client| client.shaded);
-        let accepts_direct_focus = if shaded {
-            true
+        let (accepts_direct_focus, supports_take_focus) = if shaded {
+            (true, false)
+        } else if let Some(hints) = self.client_hints.get(&id).copied() {
+            (hints.accepts_direct_focus, hints.supports_take_focus)
         } else {
-            WmHints::get(&self.connection, window)?
+            let accepts_direct_focus = WmHints::get(&self.connection, window)?
                 .reply()?
                 .and_then(|hints| hints.input)
-                .unwrap_or(true)
+                .unwrap_or(true);
+            let supports_take_focus = self.supports_protocol(window, self.atoms.WM_TAKE_FOCUS)?;
+            (accepts_direct_focus, supports_take_focus)
         };
-        let supports_take_focus =
-            !shaded && self.supports_protocol(window, self.atoms.WM_TAKE_FOCUS)?;
         let methods = focus_methods(accepts_direct_focus, supports_take_focus, timestamp);
         if !methods.direct && !methods.take_focus {
             debug!(
@@ -10955,6 +11178,9 @@ impl WindowManager {
                 {
                     self.finish_drag(event.time)?;
                 }
+                if event.atom == self.atoms.WM_PROTOCOLS {
+                    self.refresh_client_protocols(event.window)?;
+                }
                 self.refresh_sync_counter(event.window)?;
             }
             Event::PropertyNotify(event)
@@ -10999,7 +11225,11 @@ impl WindowManager {
                 if event.atom == self.atoms._NET_WM_ALLOWED_ACTIONS
                     && self.clients.contains(client_id(event.window)) =>
             {
-                self.publish_allowed_actions(client_id(event.window))?;
+                let id = client_id(event.window);
+                if !self.consume_expected_allowed_actions_notify(id) {
+                    self.published_allowed_actions.get_mut().remove(&id);
+                    self.publish_allowed_actions(id)?;
+                }
             }
             Event::PropertyNotify(event)
                 if (event.atom == self.atoms._NET_WM_NAME
@@ -11037,24 +11267,26 @@ impl WindowManager {
                 self.move_to_workspace(id, assignment, event.time, false)?;
             }
             Event::PropertyNotify(event)
-                if (event.atom == self.atoms.WM_TRANSIENT_FOR
-                    || event.atom == u32::from(AtomEnum::WM_HINTS)
-                    || event.atom == self.atoms._NET_WM_STATE)
+                if event.atom == self.atoms.WM_TRANSIENT_FOR
                     && self.clients.contains(client_id(event.window)) =>
             {
                 self.last_timestamp = event.time;
-                self.refresh_relationships(event.window, event.time)?;
+                self.refresh_transient_for(event.window, event.time)?;
+                self.refresh_client_policy(event.window)?;
+            }
+            Event::PropertyNotify(event)
                 if event.atom == u32::from(AtomEnum::WM_HINTS)
-                    || event.atom == self.atoms._NET_WM_STATE
-                {
-                    self.refresh_client_presentation(event.window)?;
-                }
-                if event.atom == self.atoms._NET_WM_STATE {
-                    self.sync_wm_owned_states(event.window)?;
-                }
-                if event.atom == self.atoms.WM_TRANSIENT_FOR {
-                    self.refresh_client_policy(event.window)?;
-                }
+                    && self.clients.contains(client_id(event.window)) =>
+            {
+                self.last_timestamp = event.time;
+                self.refresh_wm_hints(event.window, event.time)?;
+            }
+            Event::PropertyNotify(event)
+                if event.atom == self.atoms._NET_WM_STATE
+                    && self.clients.contains(client_id(event.window)) =>
+            {
+                self.last_timestamp = event.time;
+                self.handle_wm_state_property_notify(event.window, event.state, event.time)?;
             }
             Event::PropertyNotify(event)
                 if (event.atom == self.atoms._NET_WM_WINDOW_TYPE
@@ -14545,7 +14777,16 @@ impl WindowManager {
             return Ok(());
         }
         let window = window_id(client);
-        if self.supports_protocol(window, self.atoms.WM_DELETE_WINDOW)? {
+        let (supports_delete_window, supports_ping) =
+            if let Some(hints) = self.client_hints.get(&client).copied() {
+                (hints.supports_delete_window, hints.supports_ping)
+            } else {
+                (
+                    self.supports_protocol(window, self.atoms.WM_DELETE_WINDOW)?,
+                    self.supports_protocol(window, self.atoms._NET_WM_PING)?,
+                )
+            };
+        if supports_delete_window {
             let message = ClientMessageEvent::new(
                 32,
                 window,
@@ -14554,7 +14795,7 @@ impl WindowManager {
             );
             self.connection
                 .send_event(false, window, EventMask::NO_EVENT, message)?;
-            if self.supports_protocol(window, self.atoms._NET_WM_PING)? {
+            if supports_ping {
                 self.start_client_ping(client, timestamp)?;
             }
         } else {
@@ -14680,44 +14921,16 @@ impl WindowManager {
         })
     }
 
-    fn read_relationships(&self, window: Window) -> Result<Relationships, X11Error> {
-        let transient = self
-            .connection
-            .get_property(
-                false,
-                window,
-                self.atoms.WM_TRANSIENT_FOR,
-                AtomEnum::WINDOW,
-                0,
-                1,
-            )?
-            .reply()?
-            .value32()
-            .and_then(|mut windows| windows.next());
-        let transient_for = match transient {
-            Some(parent) if parent == self.root => Some(TransientTarget::Group),
-            Some(parent) if parent != window => Some(TransientTarget::Client(client_id(parent))),
-            _ => None,
-        };
-        let group = WmHints::get(&self.connection, window)?
-            .reply()?
-            .and_then(|hints| hints.window_group)
-            .map(client_id);
-        let modal = self
-            .read_atom_list(window, self.atoms._NET_WM_STATE)?
-            .contains(&self.atoms._NET_WM_STATE_MODAL);
-        Ok(Relationships {
-            transient_for,
-            group,
-            modal,
-        })
-    }
-
     fn read_client_presentation(&self, window: Window) -> Result<ClientPresentation, X11Error> {
-        let states = self.read_atom_list(window, self.atoms._NET_WM_STATE)?;
-        let wm_urgent = WmHints::get(&self.connection, window)?
-            .reply()?
-            .is_some_and(|hints| hints.urgent);
+        let id = client_id(window);
+        let states = self.cached_wm_states(window)?;
+        let wm_urgent = if let Some(hints) = self.client_hints.get(&id).copied() {
+            hints.wm_urgent
+        } else {
+            WmHints::get(&self.connection, window)?
+                .reply()?
+                .is_some_and(|hints| hints.urgent)
+        };
         Ok(ClientPresentation {
             skip_taskbar: states.contains(&self.atoms._NET_WM_STATE_SKIP_TASKBAR),
             skip_pager: states.contains(&self.atoms._NET_WM_STATE_SKIP_PAGER),
@@ -14840,8 +15053,12 @@ impl WindowManager {
             .map_or_else(Vec::new, |atoms| atoms.collect()))
     }
 
-    fn refresh_relationships(&mut self, window: Window, timestamp: u32) -> Result<(), X11Error> {
-        let relationships = self.read_relationships(window)?;
+    fn apply_relationships_update(
+        &mut self,
+        window: Window,
+        relationships: Relationships,
+        timestamp: u32,
+    ) -> Result<(), X11Error> {
         let inherited_workspace = match relationships.transient_for {
             Some(TransientTarget::Client(parent)) => {
                 self.clients.get(parent).map(|client| client.workspace)
@@ -14861,6 +15078,94 @@ impl WindowManager {
             self.enforce_layers()?;
         }
         self.redirect_modal_focus(timestamp)
+    }
+
+    fn refresh_transient_for(&mut self, window: Window, timestamp: u32) -> Result<(), X11Error> {
+        let id = client_id(window);
+        let Some(current) = self.clients.get(id).copied() else {
+            return Ok(());
+        };
+        let transient = self
+            .connection
+            .get_property(
+                false,
+                window,
+                self.atoms.WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )?
+            .reply()?
+            .value32()
+            .and_then(|mut windows| windows.next());
+        let transient_for = match transient {
+            Some(parent) if parent == self.root => Some(TransientTarget::Group),
+            Some(parent) if parent != window => Some(TransientTarget::Client(client_id(parent))),
+            _ => None,
+        };
+        self.apply_relationships_update(
+            window,
+            Relationships {
+                transient_for,
+                group: current.group,
+                modal: current.modal,
+            },
+            timestamp,
+        )
+    }
+
+    fn refresh_wm_hints(&mut self, window: Window, timestamp: u32) -> Result<(), X11Error> {
+        let id = client_id(window);
+        let Some(current) = self.clients.get(id).copied() else {
+            return Ok(());
+        };
+        let wm_hints = WmHints::get(&self.connection, window)?.reply()?;
+        let entry = self.client_hints.entry(id).or_default();
+        entry.update_wm_hints(wm_hints.as_ref());
+        let group = wm_hints.and_then(|hints| hints.window_group).map(client_id);
+        self.apply_relationships_update(
+            window,
+            Relationships {
+                transient_for: current.transient_for,
+                group,
+                modal: current.modal,
+            },
+            timestamp,
+        )?;
+        self.refresh_client_presentation(window)
+    }
+
+    fn handle_wm_state_property_notify(
+        &mut self,
+        window: Window,
+        state: Property,
+        timestamp: u32,
+    ) -> Result<(), X11Error> {
+        let id = client_id(window);
+        if self.consume_expected_wm_state_notify(id) {
+            return Ok(());
+        }
+        let Some(current) = self.clients.get(id).copied() else {
+            return Ok(());
+        };
+        let states = if state == Property::DELETE {
+            Vec::new()
+        } else {
+            self.read_atom_list(window, self.atoms._NET_WM_STATE)?
+        };
+        let modal = states.contains(&self.atoms._NET_WM_STATE_MODAL);
+        self.client_wm_states.get_mut().insert(id, states);
+        self.apply_relationships_update(
+            window,
+            Relationships {
+                transient_for: current.transient_for,
+                group: current.group,
+                modal,
+            },
+            timestamp,
+        )?;
+        self.refresh_client_presentation(window)?;
+        self.sync_wm_owned_states(window)
     }
 
     fn refresh_client_policy(&mut self, window: Window) -> Result<(), X11Error> {
@@ -15176,7 +15481,8 @@ impl WindowManager {
         let operations = client.operations();
         let mut actions = [NONE; 11];
         let mut count = 0;
-        for (enabled, atom) in [
+        let mut mask = 0_u16;
+        for (bit, (enabled, atom)) in [
             (
                 operations.workspace_movable,
                 self.atoms._NET_WM_ACTION_CHANGE_DESKTOP,
@@ -15200,16 +15506,20 @@ impl WindowManager {
             (operations.closable, self.atoms._NET_WM_ACTION_CLOSE),
             (operations.above, self.atoms._NET_WM_ACTION_ABOVE),
             (operations.below, self.atoms._NET_WM_ACTION_BELOW),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if enabled {
                 actions[count] = atom;
                 count += 1;
+                mask |= 1_u16 << bit;
             }
         }
-        let actions = &actions[..count];
-        if self.read_atom_list(window_id(id), self.atoms._NET_WM_ALLOWED_ACTIONS)? == actions {
+        if self.published_allowed_actions.borrow().get(&id) == Some(&mask) {
             return Ok(());
         }
+        let actions = &actions[..count];
         self.connection.change_property32(
             x11rb::protocol::xproto::PropMode::REPLACE,
             window_id(id),
@@ -15217,60 +15527,45 @@ impl WindowManager {
             AtomEnum::ATOM,
             actions,
         )?;
+        self.published_allowed_actions.borrow_mut().insert(id, mask);
+        if self.frames.contains_key(&id) {
+            let mut expected = self.expected_allowed_actions_notifies.borrow_mut();
+            let count = expected.entry(id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
         Ok(())
+    }
+
+    fn consume_expected_allowed_actions_notify(&self, id: ClientId) -> bool {
+        let mut expected = self.expected_allowed_actions_notifies.borrow_mut();
+        let Some(count) = expected.get_mut(&id) else {
+            return false;
+        };
+        if *count <= 1 {
+            expected.remove(&id);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 
     fn read_strut(&self, window: Window) -> Result<Option<EdgeReservations>, X11Error> {
         let partial = self.read_cardinals(window, self.atoms._NET_WM_STRUT_PARTIAL)?;
-        if let [
-            left,
-            right,
-            top,
-            bottom,
-            left_start,
-            left_end,
-            right_start,
-            right_end,
-            top_start,
-            top_end,
-            bottom_start,
-            bottom_end,
-        ] = partial.as_slice()
-        {
-            return Ok(Some(edge_reservations(
-                [*left, *right, *top, *bottom],
-                [
-                    (*left_start, *left_end),
-                    (*right_start, *right_end),
-                    (*top_start, *top_end),
-                    (*bottom_start, *bottom_end),
-                ],
-            )));
+        if let Some(strut) = parse_strut_properties(&partial, &[], self.screen_geometry()) {
+            return Ok(Some(strut));
         }
         let legacy = self.read_cardinals(window, self.atoms._NET_WM_STRUT)?;
-        let [left, right, top, bottom] = legacy.as_slice() else {
-            return Ok(None);
-        };
-        let screen = self.screen_geometry();
-        let horizontal_end = screen.width.saturating_sub(1);
-        let vertical_end = screen.height.saturating_sub(1);
-        Ok(Some(edge_reservations(
-            [*left, *right, *top, *bottom],
-            [
-                (0, vertical_end),
-                (0, vertical_end),
-                (0, horizontal_end),
-                (0, horizontal_end),
-            ],
-        )))
+        Ok(parse_strut_properties(&[], &legacy, self.screen_geometry()))
     }
 
-    fn refresh_strut(&mut self, window: Window) -> Result<(), X11Error> {
+    fn apply_strut(
+        &mut self,
+        window: Window,
+        strut: Option<EdgeReservations>,
+    ) -> Result<(), X11Error> {
         let id = client_id(window);
         let previous = self.struts.get(&id).copied();
-        let current = self
-            .read_strut(window)?
-            .filter(|strut| edge_reservations_are_nonempty(*strut));
+        let current = strut.filter(|strut| edge_reservations_are_nonempty(*strut));
         if previous == current {
             return Ok(());
         }
@@ -15280,6 +15575,11 @@ impl WindowManager {
             self.struts.remove(&id);
         }
         self.refresh_work_area().map(|_| ())
+    }
+
+    fn refresh_strut(&mut self, window: Window) -> Result<(), X11Error> {
+        let strut = self.read_strut(window)?;
+        self.apply_strut(window, strut)
     }
 
     fn refresh_work_area(&mut self) -> Result<bool, X11Error> {
@@ -15453,25 +15753,18 @@ impl WindowManager {
         horizontal: bool,
         vertical: bool,
     ) -> Result<(), X11Error> {
-        let mut states = self.read_atom_list(window, self.atoms._NET_WM_STATE)?;
-        states.retain(|state| {
-            *state != self.atoms._NET_WM_STATE_MAXIMIZED_HORZ
-                && *state != self.atoms._NET_WM_STATE_MAXIMIZED_VERT
-        });
-        if horizontal {
-            states.push(self.atoms._NET_WM_STATE_MAXIMIZED_HORZ);
-        }
-        if vertical {
-            states.push(self.atoms._NET_WM_STATE_MAXIMIZED_VERT);
-        }
-        self.connection.change_property32(
-            x11rb::protocol::xproto::PropMode::REPLACE,
-            window,
-            self.atoms._NET_WM_STATE,
-            AtomEnum::ATOM,
-            &states,
-        )?;
-        Ok(())
+        let mut states = self.cached_wm_states(window)?;
+        set_wm_state_atom(
+            &mut states,
+            self.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            horizontal,
+        );
+        set_wm_state_atom(
+            &mut states,
+            self.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            vertical,
+        );
+        self.write_wm_states(window, states, false)
     }
 
     fn toggle_full_maximize(&mut self, id: ClientId) -> Result<(), X11Error> {
@@ -15595,14 +15888,29 @@ impl WindowManager {
         Ok(())
     }
 
-    fn sync_boolean_state(&self, window: Window, atom: u32, enabled: bool) -> Result<(), X11Error> {
-        let mut states = self.read_atom_list(window, self.atoms._NET_WM_STATE)?;
-        if states.contains(&atom) == enabled {
-            return Ok(());
+    fn cached_wm_states(&self, window: Window) -> Result<Vec<u32>, X11Error> {
+        let id = client_id(window);
+        if let Some(states) = self.client_wm_states.borrow().get(&id) {
+            return Ok(states.clone());
         }
-        states.retain(|state| *state != atom);
-        if enabled {
-            states.push(atom);
+        let states = self.read_atom_list(window, self.atoms._NET_WM_STATE)?;
+        if self.clients.contains(id) {
+            self.client_wm_states
+                .borrow_mut()
+                .insert(id, states.clone());
+        }
+        Ok(states)
+    }
+
+    fn write_wm_states(
+        &self,
+        window: Window,
+        states: Vec<u32>,
+        force: bool,
+    ) -> Result<(), X11Error> {
+        let id = client_id(window);
+        if !force && self.client_wm_states.borrow().get(&id) == Some(&states) {
+            return Ok(());
         }
         self.connection.change_property32(
             x11rb::protocol::xproto::PropMode::REPLACE,
@@ -15611,7 +15919,62 @@ impl WindowManager {
             AtomEnum::ATOM,
             &states,
         )?;
+        if self.clients.contains(id) {
+            self.client_wm_states.borrow_mut().insert(id, states);
+            if self.frames.contains_key(&id) {
+                let mut expected = self.expected_wm_state_notifies.borrow_mut();
+                let count = expected.entry(id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
         Ok(())
+    }
+
+    fn consume_expected_wm_state_notify(&self, id: ClientId) -> bool {
+        let mut expected = self.expected_wm_state_notifies.borrow_mut();
+        let Some(count) = expected.get_mut(&id) else {
+            return false;
+        };
+        if *count <= 1 {
+            expected.remove(&id);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    fn sync_initial_wm_states(
+        &self,
+        window: Window,
+        layer: ClientLayer,
+        skip_taskbar: bool,
+        skip_pager: bool,
+        iconic: bool,
+    ) -> Result<(), X11Error> {
+        let mut states = self.cached_wm_states(window)?;
+        set_wm_state_layer(
+            &mut states,
+            layer,
+            self.atoms._NET_WM_STATE_ABOVE,
+            self.atoms._NET_WM_STATE_BELOW,
+        );
+        set_wm_state_atom(
+            &mut states,
+            self.atoms._NET_WM_STATE_SKIP_TASKBAR,
+            skip_taskbar,
+        );
+        set_wm_state_atom(&mut states, self.atoms._NET_WM_STATE_SKIP_PAGER, skip_pager);
+        set_wm_state_atom(&mut states, self.atoms._NET_WM_STATE_HIDDEN, iconic);
+        set_wm_state_atom(&mut states, self.atoms._NET_WM_STATE_FOCUSED, false);
+        self.write_wm_states(window, states, true)
+    }
+
+    fn sync_boolean_state(&self, window: Window, atom: u32, enabled: bool) -> Result<(), X11Error> {
+        let mut states = self.cached_wm_states(window)?;
+        if !set_wm_state_atom(&mut states, atom, enabled) {
+            return Ok(());
+        }
+        self.write_wm_states(window, states, false)
     }
 
     fn sync_wm_owned_states(&self, window: Window) -> Result<(), X11Error> {
@@ -15619,13 +15982,19 @@ impl WindowManager {
         let Some(client) = self.clients.get(id) else {
             return Ok(());
         };
-        self.sync_boolean_state(window, self.atoms._NET_WM_STATE_HIDDEN, client.iconic)?;
-        self.sync_boolean_state(window, self.atoms._NET_WM_STATE_SHADED, client.shaded)?;
-        self.sync_boolean_state(
-            window,
+        let mut states = self.cached_wm_states(window)?;
+        let mut changed = false;
+        changed |= set_wm_state_atom(&mut states, self.atoms._NET_WM_STATE_HIDDEN, client.iconic);
+        changed |= set_wm_state_atom(&mut states, self.atoms._NET_WM_STATE_SHADED, client.shaded);
+        changed |= set_wm_state_atom(
+            &mut states,
             self.atoms._NET_WM_STATE_FOCUSED,
             self.clients.focused() == Some(id),
-        )
+        );
+        if changed {
+            self.write_wm_states(window, states, false)?;
+        }
+        Ok(())
     }
 
     fn sync_focused_state(&mut self) -> Result<(), X11Error> {
@@ -15647,7 +16016,7 @@ impl WindowManager {
 
     fn clear_demands_attention(&mut self, window: Window) -> Result<(), X11Error> {
         if !self
-            .read_atom_list(window, self.atoms._NET_WM_STATE)?
+            .cached_wm_states(window)?
             .contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION)
         {
             return Ok(());
@@ -15657,23 +16026,14 @@ impl WindowManager {
     }
 
     fn sync_layer_state(&self, window: Window, layer: ClientLayer) -> Result<(), X11Error> {
-        let mut states = self.read_atom_list(window, self.atoms._NET_WM_STATE)?;
-        states.retain(|state| {
-            *state != self.atoms._NET_WM_STATE_ABOVE && *state != self.atoms._NET_WM_STATE_BELOW
-        });
-        match layer {
-            ClientLayer::Below => states.push(self.atoms._NET_WM_STATE_BELOW),
-            ClientLayer::Normal => {}
-            ClientLayer::Above => states.push(self.atoms._NET_WM_STATE_ABOVE),
-        }
-        self.connection.change_property32(
-            x11rb::protocol::xproto::PropMode::REPLACE,
-            window,
-            self.atoms._NET_WM_STATE,
-            AtomEnum::ATOM,
-            &states,
-        )?;
-        Ok(())
+        let mut states = self.cached_wm_states(window)?;
+        set_wm_state_layer(
+            &mut states,
+            layer,
+            self.atoms._NET_WM_STATE_ABOVE,
+            self.atoms._NET_WM_STATE_BELOW,
+        );
+        self.write_wm_states(window, states, false)
     }
 
     fn update_net_wm_state(&mut self, event: &ClientMessageEvent) -> Result<(), X11Error> {
@@ -15691,7 +16051,7 @@ impl WindowManager {
             self.atoms._NET_WM_STATE_SKIP_PAGER,
             self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
         ];
-        let mut states = self.read_atom_list(event.window, self.atoms._NET_WM_STATE)?;
+        let mut states = self.cached_wm_states(event.window)?;
         let mut presentation_changed = false;
         for (index, state) in requested.into_iter().enumerate() {
             if (index == 1 && state == requested[0]) || !presentation_atoms.contains(&state) {
@@ -15701,41 +16061,19 @@ impl WindowManager {
             let Some(enabled) = ewmh_state_action(current, data[0]) else {
                 continue;
             };
-            if enabled == current {
-                continue;
+            if set_wm_state_atom(&mut states, state, enabled) {
+                presentation_changed = true;
             }
-            states.retain(|candidate| *candidate != state);
-            if enabled {
-                states.push(state);
-            }
-            presentation_changed = true;
         }
         if presentation_changed {
-            self.connection.change_property32(
-                x11rb::protocol::xproto::PropMode::REPLACE,
-                event.window,
-                self.atoms._NET_WM_STATE,
-                AtomEnum::ATOM,
-                &states,
-            )?;
+            self.write_wm_states(event.window, states, false)?;
             self.refresh_client_presentation(event.window)?;
         }
 
         if requested.contains(&self.atoms._NET_WM_STATE_MODAL)
             && let Some(modal) = ewmh_state_action(client.modal, data[0])
         {
-            let mut states = self.read_atom_list(event.window, self.atoms._NET_WM_STATE)?;
-            states.retain(|state| *state != self.atoms._NET_WM_STATE_MODAL);
-            if modal {
-                states.push(self.atoms._NET_WM_STATE_MODAL);
-            }
-            self.connection.change_property32(
-                x11rb::protocol::xproto::PropMode::REPLACE,
-                event.window,
-                self.atoms._NET_WM_STATE,
-                AtomEnum::ATOM,
-                &states,
-            )?;
+            self.sync_boolean_state(event.window, self.atoms._NET_WM_STATE_MODAL, modal)?;
             self.clients.set_modal(id, modal);
             if modal {
                 self.redirect_modal_focus(self.last_timestamp)?;
@@ -17943,10 +18281,145 @@ struct InitialGeometry {
     border_width: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClientHintsProtocols {
+    accepts_direct_focus: bool,
+    wm_urgent: bool,
+    supports_take_focus: bool,
+    supports_delete_window: bool,
+    supports_ping: bool,
+    supports_sync_request: bool,
+}
+
+impl Default for ClientHintsProtocols {
+    fn default() -> Self {
+        Self {
+            accepts_direct_focus: true,
+            wm_urgent: false,
+            supports_take_focus: false,
+            supports_delete_window: false,
+            supports_ping: false,
+            supports_sync_request: false,
+        }
+    }
+}
+
+impl ClientHintsProtocols {
+    fn from_wm_hints(wm_hints: Option<&WmHints>) -> Self {
+        let mut hints = Self::default();
+        hints.update_wm_hints(wm_hints);
+        hints
+    }
+
+    fn update_wm_hints(&mut self, wm_hints: Option<&WmHints>) {
+        self.accepts_direct_focus = wm_hints.and_then(|hints| hints.input).unwrap_or(true);
+        self.wm_urgent = wm_hints.is_some_and(|hints| hints.urgent);
+    }
+
+    fn update_protocols(&mut self, protocols: &[u32], atoms: &Atoms) {
+        self.supports_take_focus = protocols.contains(&atoms.WM_TAKE_FOCUS);
+        self.supports_delete_window = protocols.contains(&atoms.WM_DELETE_WINDOW);
+        self.supports_ping = protocols.contains(&atoms._NET_WM_PING);
+        self.supports_sync_request = protocols.contains(&atoms._NET_WM_SYNC_REQUEST);
+    }
+}
+
+fn set_wm_state_atom(states: &mut Vec<u32>, atom: u32, enabled: bool) -> bool {
+    let before_len = states.len();
+    states.retain(|state| *state != atom);
+    let had = states.len() != before_len;
+    if enabled {
+        states.push(atom);
+    }
+    had != enabled || (before_len - states.len().saturating_sub(usize::from(enabled))) > 1
+}
+
+fn set_wm_state_layer(states: &mut Vec<u32>, layer: ClientLayer, above: u32, below: u32) {
+    states.retain(|state| *state != above && *state != below);
+    match layer {
+        ClientLayer::Below => states.push(below),
+        ClientLayer::Normal => {}
+        ClientLayer::Above => states.push(above),
+    }
+}
+
+fn is_default_input_shape(
+    rectangles: &[Rectangle],
+    width: u16,
+    height: u16,
+    border_width: u16,
+) -> bool {
+    let [rectangle] = rectangles else {
+        return false;
+    };
+    let border = i16::try_from(border_width).unwrap_or(i16::MAX);
+    // Xorg's ShapeGetRectangles(ShapeInput) historically returns
+    // (-bw, -bw, width + bw, height + bw) for an unshaped window with a border,
+    // while other servers may return (-bw, -bw, width + 2*bw, height + 2*bw)
+    // or (0, 0, width, height).
+    let xorg_width = width.saturating_add(border_width);
+    let xorg_height = height.saturating_add(border_width);
+    let full_width = width.saturating_add(border_width.saturating_mul(2));
+    let full_height = height.saturating_add(border_width.saturating_mul(2));
+    (rectangle.x == 0 && rectangle.y == 0 && rectangle.width == width && rectangle.height == height)
+        || (rectangle.x == -border
+            && rectangle.y == -border
+            && ((rectangle.width == xorg_width && rectangle.height == xorg_height)
+                || (rectangle.width == full_width && rectangle.height == full_height)))
+}
+
+fn parse_strut_properties(
+    partial: &[u32],
+    legacy: &[u32],
+    screen: Geometry,
+) -> Option<EdgeReservations> {
+    if let [
+        left,
+        right,
+        top,
+        bottom,
+        left_start,
+        left_end,
+        right_start,
+        right_end,
+        top_start,
+        top_end,
+        bottom_start,
+        bottom_end,
+    ] = partial
+    {
+        return Some(edge_reservations(
+            [*left, *right, *top, *bottom],
+            [
+                (*left_start, *left_end),
+                (*right_start, *right_end),
+                (*top_start, *top_end),
+                (*bottom_start, *bottom_end),
+            ],
+        ));
+    }
+    let [left, right, top, bottom] = legacy else {
+        return None;
+    };
+    let horizontal_end = screen.width.saturating_sub(1);
+    let vertical_end = screen.height.saturating_sub(1);
+    Some(edge_reservations(
+        [*left, *right, *top, *bottom],
+        [
+            (0, vertical_end),
+            (0, vertical_end),
+            (0, horizontal_end),
+            (0, horizontal_end),
+        ],
+    ))
+}
+
 struct InitialClientMetadata {
+    attributes: GetWindowAttributesReply,
+    root: Window,
     geometry: InitialGeometry,
     initially_iconic: bool,
-    urgent: bool,
+    hints: ClientHintsProtocols,
     normal_hints: NormalHints,
     relationships: Relationships,
     user_time: Option<u32>,
@@ -17959,6 +18432,13 @@ struct InitialClientMetadata {
     command: Vec<String>,
     desktop: Option<u32>,
     startup_id: Option<String>,
+    opacity: Option<u32>,
+    colormap_windows: Vec<Window>,
+    sync_counter: Option<Counter>,
+    icon: Option<ClientIcon>,
+    strut: Option<EdgeReservations>,
+    bounding_shaped: bool,
+    input_shaped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22713,5 +23193,90 @@ mod tests {
         assert_eq!((reservations.bottom.start, reservations.bottom.end), (7, 8));
         assert!(edge_reservations_are_nonempty(reservations));
         assert!(!edge_reservations_are_nonempty(EdgeReservations::default()));
+    }
+
+    #[test]
+    fn cached_wm_state_helpers_deduplicate_and_detect_noops() {
+        let mut states = vec![10, 20, 10];
+        assert!(set_wm_state_atom(&mut states, 10, true));
+        assert_eq!(states, vec![20, 10]);
+        assert!(!set_wm_state_atom(&mut states, 10, true));
+        assert!(set_wm_state_atom(&mut states, 30, true));
+        assert_eq!(states, vec![20, 10, 30]);
+        assert!(set_wm_state_atom(&mut states, 20, false));
+        assert!(!set_wm_state_atom(&mut states, 20, false));
+        assert_eq!(states, vec![10, 30]);
+
+        set_wm_state_layer(&mut states, ClientLayer::Above, 100, 200);
+        assert!(states.contains(&100) && !states.contains(&200));
+        set_wm_state_layer(&mut states, ClientLayer::Below, 100, 200);
+        assert!(!states.contains(&100) && states.contains(&200));
+        set_wm_state_layer(&mut states, ClientLayer::Normal, 100, 200);
+        assert!(!states.contains(&100) && !states.contains(&200));
+    }
+
+    #[test]
+    fn strut_property_parser_prefers_partial_over_legacy() {
+        let screen = Geometry::new(0, 0, 1920, 1080);
+        let partial = [0, 0, 28, 0, 0, 0, 0, 0, 0, 1919, 0, 0];
+        let legacy = [0, 0, 40, 0];
+        let parsed = parse_strut_properties(&partial, &legacy, screen).expect("partial strut");
+        assert_eq!(parsed.top.depth, 28);
+        assert_eq!((parsed.top.start, parsed.top.end), (0, 1919));
+
+        let fallback = parse_strut_properties(&[], &legacy, screen).expect("legacy strut");
+        assert_eq!(fallback.top.depth, 40);
+        assert_eq!((fallback.top.start, fallback.top.end), (0, 1919));
+
+        assert!(parse_strut_properties(&[1, 2], &[3], screen).is_none());
+    }
+
+    #[test]
+    fn default_input_shape_accounts_for_client_border_width() {
+        assert!(is_default_input_shape(
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 200,
+            }],
+            300,
+            200,
+            0
+        ));
+        assert!(is_default_input_shape(
+            &[Rectangle {
+                x: -1,
+                y: -1,
+                width: 275,
+                height: 125,
+            }],
+            274,
+            124,
+            1
+        ));
+        assert!(is_default_input_shape(
+            &[Rectangle {
+                x: -2,
+                y: -2,
+                width: 304,
+                height: 204,
+            }],
+            300,
+            200,
+            2
+        ));
+        assert!(!is_default_input_shape(
+            &[Rectangle {
+                x: 10,
+                y: 10,
+                width: 100,
+                height: 100,
+            }],
+            300,
+            200,
+            0
+        ));
+        assert!(!is_default_input_shape(&[], 300, 200, 0));
     }
 }

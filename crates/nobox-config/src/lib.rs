@@ -1,6 +1,7 @@
 //! Loading, validation, discovery, and compatibility import for nobox configuration.
 
 mod agent;
+mod clock;
 mod document;
 mod openbox_theme;
 
@@ -461,14 +462,7 @@ impl Config {
                 return Err(ConfigError::DuplicatePanelItem(*item));
             }
         }
-        if self.panel.clock_format.is_empty()
-            || self.panel.clock_format.len() > 128
-            || self.panel.clock_format.contains(['\0', '\n', '\r'])
-            || chrono::format::StrftimeItems::new(&self.panel.clock_format)
-                .any(|item| matches!(item, chrono::format::Item::Error))
-        {
-            return Err(ConfigError::InvalidPanelClockFormat);
-        }
+        self.panel.validate_clock_format()?;
         if self.panel.launchers.len() > MAX_PANEL_LAUNCHERS {
             return Err(ConfigError::TooManyPanelLaunchers(
                 self.panel.launchers.len(),

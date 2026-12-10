@@ -10,7 +10,6 @@ version = "0.4.0"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-chrono.workspace = true
 fontdb.workspace = true
 fontdue.workspace = true
 nobox-config = { path = "../nobox-config" }

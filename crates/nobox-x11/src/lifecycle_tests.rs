@@ -186,3 +186,102 @@ fn failed_binding_rollback_releases_the_new_font() -> Result<(), X11Error> {
     assert_eq!(font.count, 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "runs under x11-client-lifetime on a private display"]
+fn cached_hints_protocols_and_states_track_live_updates_and_clean_up() -> Result<(), X11Error> {
+    let (mut manager, owner) = fixture()?;
+    let window = client_window(&owner, manager.root)?;
+    let id = client_id(window);
+    let wm_protocols = manager.atoms.WM_PROTOCOLS;
+    let wm_take_focus = manager.atoms.WM_TAKE_FOCUS;
+    let wm_delete = manager.atoms.WM_DELETE_WINDOW;
+    let net_wm_state = manager.atoms._NET_WM_STATE;
+    let focused_atom = manager.atoms._NET_WM_STATE_FOCUSED;
+    let skip_taskbar_atom = manager.atoms._NET_WM_STATE_SKIP_TASKBAR;
+
+    owner
+        .change_property32(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            window,
+            wm_protocols,
+            AtomEnum::ATOM,
+            &[wm_take_focus, wm_delete],
+        )?
+        .check()?;
+    manager.manage(window, true)?;
+    manager.finish_pending_new_focus()?;
+    manager.connection.flush()?;
+
+    let hints = manager
+        .client_hints
+        .get(&id)
+        .copied()
+        .expect("cached hints");
+    assert!(hints.accepts_direct_focus);
+    assert!(hints.supports_take_focus);
+    assert!(hints.supports_delete_window);
+    assert!(!hints.supports_ping);
+    assert!(manager.published_allowed_actions.borrow().contains_key(&id));
+    assert!(
+        manager
+            .client_wm_states
+            .borrow()
+            .get(&id)
+            .is_some_and(|states| states.contains(&focused_atom))
+    );
+
+    // Drain any queued self-generated PropertyNotify events from manage/focus.
+    while let Some(event) = manager.connection.poll_for_event()? {
+        manager.handle_event(event)?;
+    }
+    assert!(
+        !manager
+            .expected_wm_state_notifies
+            .borrow()
+            .contains_key(&id)
+    );
+
+    // Direct client mutation to _NET_WM_STATE drops FOCUSED and sets SKIP_TASKBAR.
+    // The manager must observe it, keep SKIP_TASKBAR, and repair WM-owned FOCUSED.
+    owner
+        .change_property32(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            window,
+            net_wm_state,
+            AtomEnum::ATOM,
+            &[skip_taskbar_atom],
+        )?
+        .check()?;
+    manager.handle_wm_state_property_notify(window, Property::NEW_VALUE, CURRENT_TIME)?;
+    let states = manager.read_atom_list(window, net_wm_state)?;
+    assert!(states.contains(&skip_taskbar_atom));
+    assert!(states.contains(&focused_atom));
+
+    // Live WM_PROTOCOLS removal updates the cached protocol bits.
+    owner.delete_property(window, wm_protocols)?.check()?;
+    manager.refresh_client_protocols(window)?;
+    let updated = manager.client_hints[&id];
+    assert!(!updated.supports_take_focus);
+    assert!(!updated.supports_delete_window);
+
+    // Unmanage retires every cached entry.
+    manager.unmanage(window, true)?;
+    assert!(!manager.client_hints.contains_key(&id));
+    assert!(!manager.client_wm_states.borrow().contains_key(&id));
+    assert!(
+        !manager
+            .expected_wm_state_notifies
+            .borrow()
+            .contains_key(&id)
+    );
+    assert!(!manager.published_allowed_actions.borrow().contains_key(&id));
+    assert!(
+        !manager
+            .expected_allowed_actions_notifies
+            .borrow()
+            .contains_key(&id)
+    );
+    owner.destroy_window(window)?.check()?;
+    Ok(())
+}

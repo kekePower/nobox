@@ -1,5 +1,5 @@
 [Desktop Entry]
-Name=nobox Preferences
+Name=Nobox Settings
 Comment=Configure the nobox window manager
 Exec=nobox-settings
 TryExec=nobox-settings

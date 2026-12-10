@@ -36,20 +36,16 @@ from the default session menu.
 nobox-settings
 ```
 
-The optional native settings application exposes the daily-driver focus,
-workspace/startup, reserved-edge, pointer, overlay, and appearance controls as
-validated forms. Its Desktops page has an explicit desktop count and one
-ordered name field per desktop; the Openbox-compatible default is four. Its
-window-chrome specimen follows the active theme values, and its Advanced TOML
-page retains complete access to bindings, menus, and application rules. Every
-friendly edit preserves comments and unrelated TOML, and **Save and apply**
-parses and saves through the same canonical `nobox-config::ConfigDocument` API
-used by the rest of the project before an atomic user-only file replacement.
-Invalid or oversized input remains on screen with an actionable error and
-cannot replace the last valid file. Unsaved changes are confirmed on close.
-When a Nobox session is running, Settings asks it to apply the saved file in
-place. If no session accepts the reload, the file remains saved and Settings
-reports that it will take effect when Nobox starts or is reconfigured.
+**Windows** opens with focus and movement. Under **Desktop & displays**, change
+the number of desktops or expand their names, screen margins, or Wayland display
+rules. **Keyboard & commands** pairs commands with their shortcuts and includes
+Wayland keyboard layouts. **Appearance** previews window frame changes.
+
+Use **Config file** for menus, bindings and application rules. Form edits
+preserve comments and unrelated settings. **Save and apply** validates the
+document, saves it atomically with user-only permissions and requests a session
+reload. If no session accepts the reload, the changes take effect the next
+time Nobox starts or reloads. Closing with unsaved edits asks for confirmation.
 
 The Panel page configures the separate optional `nobox-panel` process. It is
 disabled by default. Enabling it creates an EWMH dock in an X11 session or an
@@ -57,7 +53,9 @@ independent layer-shell surface in a Wayland session, with a configurable
 top/bottom position, height, padding, spacing, colors, and matching work-area
 reservation. `items` orders `launchers`, `workspaces`, `tasks`, `spacer`, and
 `clock` from left to right; `spacer` consumes the unused width. Each item may
-appear at most once, while the existing `show_workspaces`, `show_tasks`, and
+appear at most once. In **Panel components**, check an item to show it and use
+the arrows to move it earlier or later. Hiding desktop buttons, window buttons
+or the clock preserves their position. The `show_workspaces`, `show_tasks`, and
 `show_clock` switches provide quick visibility controls.
 
 `launchers` is an ordered list of desktop-entry IDs selected from the bounded
@@ -228,7 +226,7 @@ stored exactly in millihertz. Transform accepts `normal`, `rotate90`,
 must be exactly representable in Wayland's 1/120 units. Connector names are
 unique and at most one enabled entry may be primary.
 
-The Displays page in `nobox-settings` provides the same validated controls,
+**Desktop & displays → Displays (Wayland)** in `nobox-settings` provides the same validated controls,
 including adding or removing connector rules. An empty rule list restores
 automatic preferred-mode, left-to-right layout. Save and apply targets the
 current Nobox Wayland session when Settings is launched as a Wayland client,
@@ -256,7 +254,7 @@ variant = ""
 options = "compose:rwin"
 ```
 
-Settings exposes all four fields on the Behavior page. A valid change is
+Settings exposes all four fields under **Keyboard & commands → Keyboard layout (Wayland)**. A valid change is
 applied to the running Wayland seat. If xkbcommon cannot compile a changed
 keymap, Nobox logs the error and retains the active keymap; an invalid startup
 keymap similarly falls back to the environment default so a typo cannot make
@@ -272,7 +270,7 @@ multi-step sequences.
 The `[commands]` table is the single source for standard terminal, screenshot,
 active-window screenshot, and optional session-dialog commands. Typed
 `launch_terminal` and `screenshot` actions resolve through it, so the root
-menu, standard bindings, custom bindings, and the Commands page in Settings
+menu, standard bindings, custom bindings, and **Keyboard & commands** in Settings
 cannot drift onto different executables. `[shortcuts]` exposes the common
 Ctrl+Alt+T, Print, and Alt+Print aliases; the complete layered
 `[[keyboard.bindings]]` model remains available for arbitrary key sequences
@@ -528,7 +526,7 @@ Every setting here takes effect on the next configuration reload, including
 and ends every session immediately, and turning it back on brings it up
 without restarting the window manager. The settings application exposes seat
 enablement, connection policy, suppression, the kill chord, and the list of
-stored grants under **Agent seat**. Its application-launch editor provides
+stored grants under **Agent access**. Its application-launch editor provides
 deny, selected-only, and all-installed-except-selected modes over the bounded
 XDG catalog. Search, categories, desktop IDs, icons, and user-installed badges
 describe what each row controls. User-installed entries have a separate switch

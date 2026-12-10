@@ -8,7 +8,7 @@ rust-version.workspace = true
 version = "0.4.0"
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 nobox-agent-wire.workspace = true
 serde.workspace = true
 thiserror.workspace = true

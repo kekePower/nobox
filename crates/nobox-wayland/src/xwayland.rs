@@ -340,6 +340,7 @@ pub(super) fn ensure_running<D>(
         display,
         None,
         std::iter::empty::<(&str, &str)>(),
+        std::iter::empty::<&str>(),
         true,
         Stdio::null(),
         Stdio::null(),
@@ -777,7 +778,7 @@ impl Compositor {
             .x11_parent(window)
             .map(TransientTarget::Client)
             .or_else(|| explicit_transient.then_some(TransientTarget::Group));
-        let modal = window.is_popup() && transient_for.is_some();
+        let modal = window.is_modal() && transient_for.is_some();
         (transient_for, group, modal)
     }
 

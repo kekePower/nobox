@@ -16,6 +16,7 @@ use agent_semantic_helper::{
 };
 use atspi::proxy::accessible::ObjectRefExt;
 use atspi::proxy::proxy_ext::ProxyExt;
+use atspi::zbus::{fdo::DBusProxy, names::BusName};
 use atspi::{AccessibilityConnection, Role, State};
 use futures_lite::future;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -23,7 +24,6 @@ use seccompiler::{
     BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch, apply_filter_all_threads,
 };
 use serde::Deserialize;
-use zbus::names::BusName;
 
 const TOTAL_DISCOVERY_MS: u64 = 1_000;
 const CALL_MS: u64 = 150;
@@ -161,10 +161,7 @@ where
     .await
 }
 
-async fn bus_pid(
-    proxy: &zbus::fdo::DBusProxy<'_>,
-    reference: &atspi::ObjectRefOwned,
-) -> Result<u32, ()> {
+async fn bus_pid(proxy: &DBusProxy<'_>, reference: &atspi::ObjectRefOwned) -> Result<u32, ()> {
     let name = reference.name().ok_or(())?.clone();
     timeout(
         Duration::from_millis(CALL_MS),
@@ -374,7 +371,7 @@ impl ProjectionScan {
 }
 
 async fn is_target_process(
-    dbus: &zbus::fdo::DBusProxy<'_>,
+    dbus: &DBusProxy<'_>,
     reference: &atspi::ObjectRefOwned,
     target: &DiscoveryRequest,
     pids: &mut BTreeMap<String, u32>,
@@ -392,7 +389,7 @@ async fn is_target_process(
 
 async fn locate_projection_root(
     connection: &AccessibilityConnection,
-    dbus: &zbus::fdo::DBusProxy<'_>,
+    dbus: &DBusProxy<'_>,
     target: &DiscoveryRequest,
     start: &atspi::ObjectRefOwned,
     wanted: u64,
@@ -480,7 +477,7 @@ fn projection_origin(target: &DiscoveryRequest, candidate: &Candidate) -> Option
 
 async fn project_subtree(
     connection: &AccessibilityConnection,
-    dbus: &zbus::fdo::DBusProxy<'_>,
+    dbus: &DBusProxy<'_>,
     target: &DiscoveryRequest,
     matched_root: &atspi::ObjectRefOwned,
     origin: &TargetRect,
@@ -574,7 +571,7 @@ fn search_matches(
 
 async fn search_subtree(
     connection: &AccessibilityConnection,
-    dbus: &zbus::fdo::DBusProxy<'_>,
+    dbus: &DBusProxy<'_>,
     target: &DiscoveryRequest,
     matched_root: &atspi::ObjectRefOwned,
     origin: &TargetRect,
@@ -649,12 +646,32 @@ async fn search_subtree(
 }
 
 async fn discover_inner(target: &DiscoveryRequest) -> Result<DiscoveryResponse, ()> {
-    let connection = AccessibilityConnection::new().await.map_err(|_| ())?;
+    // Object names and PID lookups below belong to the accessibility bus.
+    // The session bus is used only to discover its address.
+    let address: String = {
+        let session = zbus::Connection::session().await.map_err(|_| ())?;
+        session
+            .call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.a11y.Bus"),
+                "GetAddress",
+                &(),
+            )
+            .await
+            .map_err(|_| ())?
+            .body()
+            .deserialize()
+            .map_err(|_| ())?
+    };
+    let connection = AccessibilityConnection::from_address(address.parse().map_err(|_| ())?)
+        .await
+        .map_err(|_| ())?;
     let root = connection
         .root_accessible_on_registry()
         .await
         .map_err(|_| ())?;
-    let dbus = zbus::fdo::DBusProxy::new(connection.connection())
+    let dbus = DBusProxy::new(connection.connection())
         .await
         .map_err(|_| ())?;
     apply_syscall_sandbox()?;

@@ -10,7 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::Local;
 use nobox_config::{Config, PanelItem, PanelPosition, PanelTaskScope};
 use nobox_desktop::{ApplicationCatalog, DesktopApplication};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -454,9 +453,7 @@ impl Panel {
     }
 
     fn draw(&mut self, desktop: &Desktop, repaint: bool) -> Result<()> {
-        let clock = Local::now()
-            .format(&self.config.panel.clock_format)
-            .to_string();
+        let clock = self.config.panel.clock_text()?;
         let clock_changed = self.published_clock.as_ref() != Some(&clock);
         if !clock_changed && !repaint {
             return Ok(());

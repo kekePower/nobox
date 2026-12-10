@@ -132,7 +132,7 @@ use smithay::{
             RelativeMotionEvent,
         },
         touch::{
-            DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, TouchTarget,
+            DownEvent as TouchDownEvent, FrameMarker, MotionEvent as TouchMotionEvent, TouchTarget,
             UpEvent as TouchUpEvent,
         },
     },
@@ -6367,10 +6367,10 @@ impl Compositor {
             keyboard.set_focus(self, keyboard_focus, SERIAL_COUNTER.next_serial());
         }
         for managed in &self.windows {
-            if managed.window.set_activated(focused == Some(managed.id)) {
-                if let Some(toplevel) = managed.window.toplevel() {
-                    send_pending_toplevel_configure(toplevel);
-                }
+            if managed.window.set_activated(focused == Some(managed.id))
+                && let Some(toplevel) = managed.window.toplevel()
+            {
+                send_pending_toplevel_configure(toplevel);
             }
         }
         self.sync_wlr_foreign_toplevel_protocol();
@@ -13947,42 +13947,24 @@ impl PointerTarget<Compositor> for PointerFocusTarget {
 }
 
 impl TouchTarget<Compositor> for PointerFocusTarget {
-    fn down(
-        &self,
-        seat: &Seat<Compositor>,
-        data: &mut Compositor,
-        event: &TouchDownEvent,
-        sequence: Serial,
-    ) {
-        self.touch_target().down(seat, data, event, sequence);
+    fn down(&self, seat: &Seat<Compositor>, data: &mut Compositor, event: &TouchDownEvent) {
+        self.touch_target().down(seat, data, event);
     }
 
-    fn up(
-        &self,
-        seat: &Seat<Compositor>,
-        data: &mut Compositor,
-        event: &TouchUpEvent,
-        sequence: Serial,
-    ) {
-        self.touch_target().up(seat, data, event, sequence);
+    fn up(&self, seat: &Seat<Compositor>, data: &mut Compositor, event: &TouchUpEvent) {
+        self.touch_target().up(seat, data, event);
     }
 
-    fn motion(
-        &self,
-        seat: &Seat<Compositor>,
-        data: &mut Compositor,
-        event: &TouchMotionEvent,
-        sequence: Serial,
-    ) {
-        self.touch_target().motion(seat, data, event, sequence);
+    fn motion(&self, seat: &Seat<Compositor>, data: &mut Compositor, event: &TouchMotionEvent) {
+        self.touch_target().motion(seat, data, event);
     }
 
-    fn frame(&self, seat: &Seat<Compositor>, data: &mut Compositor, sequence: Serial) {
-        self.touch_target().frame(seat, data, sequence);
+    fn frame(&self, seat: &Seat<Compositor>, data: &mut Compositor, marker: FrameMarker) {
+        self.touch_target().frame(seat, data, marker);
     }
 
-    fn cancel(&self, seat: &Seat<Compositor>, data: &mut Compositor, sequence: Serial) {
-        self.touch_target().cancel(seat, data, sequence);
+    fn cancel(&self, seat: &Seat<Compositor>, data: &mut Compositor, marker: FrameMarker) {
+        self.touch_target().cancel(seat, data, marker);
     }
 
     fn shape(
@@ -13990,9 +13972,8 @@ impl TouchTarget<Compositor> for PointerFocusTarget {
         seat: &Seat<Compositor>,
         data: &mut Compositor,
         event: &smithay::input::touch::ShapeEvent,
-        sequence: Serial,
     ) {
-        self.touch_target().shape(seat, data, event, sequence);
+        self.touch_target().shape(seat, data, event);
     }
 
     fn orientation(
@@ -14000,9 +13981,12 @@ impl TouchTarget<Compositor> for PointerFocusTarget {
         seat: &Seat<Compositor>,
         data: &mut Compositor,
         event: &smithay::input::touch::OrientationEvent,
-        sequence: Serial,
     ) {
-        self.touch_target().orientation(seat, data, event, sequence);
+        self.touch_target().orientation(seat, data, event);
+    }
+
+    fn last_frame(&self, seat: &Seat<Compositor>, data: &mut Compositor) -> Option<FrameMarker> {
+        self.touch_target().last_frame(seat, data)
     }
 }
 

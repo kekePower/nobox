@@ -9,9 +9,13 @@ changes.
 ## Rust dependencies
 
 `Cargo.lock` identifies Smithay 0.7.0 and applies the reviewed upstream commit
-`ba0063fbebb6f8c2905c61d74292f213973580e0`, which supplies the direct-runtime,
+`812bd33259ff58810dadef6086d8385eeac1ca55`, which supplies the direct-runtime,
 XWayland interoperability, and live modal-request APIs used throughout the
-accepted milestones. This pin also crosses Smithay's Dispatch2 transition;
+accepted milestones. This revision replaces cgmath with glam. Its nested backend uses
+`winit 0.31.0-beta.2` and its XWayland integration uses `x11rb 0.13.2`.
+Nobox uses `x11rb 0.14.0` directly. Keep winit at the locked beta when
+refreshing dependencies because beta.4 changes its window and input APIs.
+This pin also crosses Smithay's Dispatch2 transition;
 Nobox retains its exact per-client resource validation before forwarding each
 supported protocol/data pair. The workspace dependency disables Smithay's
 default features and enables exactly:
@@ -92,12 +96,10 @@ cargo tree --package nobox-wayland --edges normal --prefix none \
   --format '{p} {l}' | sort -u
 ```
 
-At the W9 audit the normal Wayland closure contains 230 unique
-package/version/license records. Every
-package declares a license. Smithay, Wayland crates, Pixman bindings, and
-calloop are MIT licensed; x11rb is `MIT OR Apache-2.0`; most utility crates are
-MIT, Apache-2.0, or offer a permissive choice. The closure also contains
-Apache-2.0-only packages through Smithay, including `cgmath` and `approx`.
+The v0.4.0 development lockfile gives 236 distinct records for the normal
+Wayland closure on x86-64 Linux. Every package declares a license. The
+Apache-2.0-only entries include winit, its platform crates and gethostname.
+Smithay now uses glam under a choice of MIT or Apache-2.0.
 
 That last fact matters because Nobox is GPL-2.0-only. The
 [Free Software Foundation's compatibility guidance](https://www.gnu.org/licenses/license-compatibility.html)
@@ -115,14 +117,10 @@ AT-SPI helper. Updating the compatible `zbus_xml` lockfile dependency to 5.2.1
 moved that path to patched `quick-xml 0.41.0`; the final audit reports zero
 vulnerabilities.
 
-The closure still includes Smithay's `cgmath 0.18.0`, which RustSec marks
-unmaintained and warns has an unsound `swap_columns` method
-(`RUSTSEC-2026-0196` and `RUSTSEC-2026-0197`), plus the unmaintained
-`paste 1.0.15` procedural macro (`RUSTSEC-2024-0436`) and unmaintained
-`ttf-parser 0.25.1` (`RUSTSEC-2026-0192`). Smithay contains no call to
-`swap_columns`; Nobox neither calls nor exposes it. These informational notices
-are accepted source-build inputs and remain explicit Smithay/font-stack upgrade
-items. No binary-distribution claim is made.
+The December 5 update removes cgmath and its two advisories. The Wayland
+closure still contains the unmaintained paste procedural macro through Pixman
+and ttf-parser through fontdue. The full workspace findings and remaining
+AT-SPI notices are recorded in the [dependency review](crate-audit-2026-12-05.md).
 
 ## Verification commands
 

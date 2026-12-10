@@ -53,7 +53,7 @@ def main() -> None:
     patch = manifest["patch"]["crates-io"]["smithay"]
     if patch != {
         "git": "https://github.com/Smithay/smithay.git",
-        "rev": "ba0063fbebb6f8c2905c61d74292f213973580e0",
+        "rev": "812bd33259ff58810dadef6086d8385eeac1ca55",
     }:
         fail(f"unreviewed Smithay source override: {patch}")
 

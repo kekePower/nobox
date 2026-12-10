@@ -11,12 +11,12 @@ version = "0.4.0"
 async-io.workspace = true
 atspi.workspace = true
 futures-lite.workspace = true
-libc = "0.2.189"
+libc = "0.2.191"
 rustix = { workspace = true, features = ["thread"] }
 seccompiler = "0.5.0"
 serde.workspace = true
 serde_json.workspace = true
-zbus = { version = "=5.5.0", default-features = false, features = ["async-io"] }
+zbus = { version = "6.6.0", default-features = false, features = ["default-rt"] }
 
 [lints]
 workspace = true

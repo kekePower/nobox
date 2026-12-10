@@ -13,9 +13,9 @@ gui = ["dep:gtk"]
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 clap.workspace = true
-gtk = { package = "gtk4", version = "0.9.7", features = ["v4_10"], optional = true }
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_10"], optional = true }
 jpeg-encoder.workspace = true
 png.workspace = true
 x11rb = { workspace = true, features = ["xfixes"] }

@@ -63,6 +63,7 @@ completed; nested evidence is not presented as a substitute.
 
 ## Quick start
 
+Building from source requires Rust 1.92 or newer, CMake and Ninja.
 Try it safely inside a nested X server:
 
 ```sh

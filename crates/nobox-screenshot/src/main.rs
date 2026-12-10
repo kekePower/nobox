@@ -1,7 +1,6 @@
 //! `gnome-screenshot`-compatible X11 screenshot command with JPEG quality control.
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 use clap::{ArgAction, Parser, ValueEnum};
 use nobox_screenshot::{
     Capture, CursorImage, DEFAULT_JPEG_QUALITY, ImageFormat, blend_cursor, encode, x11_to_rgb,
@@ -401,16 +400,16 @@ fn resolve_format(cli: &Cli) -> Result<ImageFormat> {
     if let Some(format) = cli.format {
         return Ok(format);
     }
-    if let Some(path) = cli.file.as_deref() {
-        if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-            return match extension.to_ascii_lowercase().as_str() {
-                "png" => Ok(ImageFormat::Png),
-                "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
-                other => {
-                    bail!("cannot infer an image format from .{other}; use --format png or jpeg")
-                }
-            };
-        }
+    if let Some(path) = cli.file.as_deref()
+        && let Some(extension) = path.extension().and_then(|extension| extension.to_str())
+    {
+        return match extension.to_ascii_lowercase().as_str() {
+            "png" => Ok(ImageFormat::Png),
+            "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+            other => {
+                bail!("cannot infer an image format from .{other}; use --format png or jpeg")
+            }
+        };
     }
     Ok(if cli.quality.is_some() {
         ImageFormat::Jpeg
@@ -700,7 +699,7 @@ fn write_output(requested: Option<&Path>, format: ImageFormat, data: &[u8]) -> R
         .unwrap_or(std::env::current_dir().context("could not resolve an output directory")?);
     let stem = format!(
         "Screenshot from {}",
-        Local::now().format("%Y-%m-%d %H-%M-%S")
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S")
     );
     for suffix in 0..=100 {
         let filename = if suffix == 0 {

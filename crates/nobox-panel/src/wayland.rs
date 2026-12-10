@@ -13,7 +13,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Local;
 use fontdb::{Database, Family, Query};
 use fontdue::{Font, FontSettings};
 use nobox_config::{Config, PanelItem, PanelPosition, PanelTaskScope, RgbColor};
@@ -396,7 +395,7 @@ impl Panel {
         }
         let panel = &self.config.panel;
         let clock = if panel.show_clock && panel.items.contains(&PanelItem::Clock) {
-            Local::now().format(&panel.clock_format).to_string()
+            panel.clock_text()?
         } else {
             String::new()
         };
@@ -1001,10 +1000,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for Panel {
         {
             if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(queue, ()));
-            } else if !capabilities.contains(wl_seat::Capability::Pointer) {
-                if let Some(pointer) = state.pointer.take() {
-                    pointer.release();
-                }
+            } else if !capabilities.contains(wl_seat::Capability::Pointer)
+                && let Some(pointer) = state.pointer.take()
+            {
+                pointer.release();
             }
         }
     }

@@ -5302,10 +5302,10 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ShellProbe {
         _connection: &Connection,
         _queue: &QueueHandle<Self>,
     ) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            if state.respond_to_ping {
-                wm_base.pong(serial);
-            }
+        if let xdg_wm_base::Event::Ping { serial } = event
+            && state.respond_to_ping
+        {
+            wm_base.pong(serial);
         }
     }
 }

@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### 0.4.0 in development
 
 - Align all workspace crates on version 0.4.0.
+- Simplify Settings navigation and forms. Commands share a row with their
+  shortcuts, and panel components can be toggled and reordered directly.
+
+- Raise the minimum Rust version to 1.92 for every workspace crate.
+- Update the X11 bindings, font database, GTK and libadwaita. Replace Chrono
+  with Jiff for both panel clocks and screenshot filenames.
+- Update rustix and the two yanked lockfile entries. The reviewed Smithay
+  revision removes cgmath. The accessibility helper uses zbus 6 to discover
+  the AT-SPI bus and keeps PID checks on the AT-SPI connection.
 
 ## [0.3.9] - 2026-12-05
 

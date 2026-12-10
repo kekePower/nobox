@@ -434,10 +434,10 @@ impl AgentSeat {
         if let Some(thread) = self.acceptor.take() {
             let _ = thread.join();
         }
-        if let Err(error) = fs::remove_file(&self.socket_path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                warn!(path = %self.socket_path.display(), %error, "could not remove the agent socket");
-            }
+        if let Err(error) = fs::remove_file(&self.socket_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %self.socket_path.display(), %error, "could not remove the agent socket");
         }
     }
 }

@@ -125,6 +125,10 @@ if ! grep -A5 '^\[focus\]' "$test_dir/config.toml" | grep -q '^follow_mouse = tr
     echo "friendly settings control did not update follow_mouse" >&2
     exit 1
 fi
+if ! grep -Fq 'items = ["launchers", "workspaces", "tasks", "clock", "spacer"]' "$test_dir/config.toml"; then
+    echo "panel component order was not saved" >&2
+    exit 1
+fi
 if ! grep -A4 '^\[workspaces\]' "$test_dir/config.toml" |
     grep -q '^names = \["main", "web", "chat", "media", "five", "six"\]$'; then
     echo "friendly desktop controls did not save the count and names" >&2
