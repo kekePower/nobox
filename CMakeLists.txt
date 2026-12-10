@@ -743,6 +743,13 @@ add_test(
 set_tests_properties(x11-aero-snap PROPERTIES LABELS "integration"
                      SKIP_RETURN_CODE 77 TIMEOUT 20)
 add_test(
+    NAME x11-osd-hud
+    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-osd-hud.sh"
+            "${NOBOX_EXECUTABLE}"
+)
+set_tests_properties(x11-osd-hud PROPERTIES LABELS "integration"
+                     SKIP_RETURN_CODE 77 TIMEOUT 20)
+add_test(
     NAME x11-show-desktop
     COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/x11-show-desktop.sh"
             "${NOBOX_EXECUTABLE}"

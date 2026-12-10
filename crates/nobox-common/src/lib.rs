@@ -1,4 +1,6 @@
-//! Backend-neutral command, process, panel, and session support for Nobox.
+//! Backend-neutral command, process, panel, overlay, and session support for Nobox.
+
+pub mod overlay;
 
 use std::{
     fs::{self, OpenOptions},

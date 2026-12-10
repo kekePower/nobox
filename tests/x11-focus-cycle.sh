@@ -323,9 +323,9 @@ fi
 overlay_info=$(DISPLAY="$display" xwininfo -id "$focus_overlay")
 for expected_geometry in \
     'Absolute upper-left X:  190' \
-    'Absolute upper-left Y:  258' \
+    'Absolute upper-left Y:  227' \
     'Width: 420' \
-    'Height: 84'; do
+    'Height: 146'; do
     if ! grep -q "$expected_geometry" <<<"$overlay_info"; then
         echo "focus-switcher geometry did not contain '$expected_geometry'" >&2
         echo "$overlay_info" >&2

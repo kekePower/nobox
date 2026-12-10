@@ -164,9 +164,29 @@ parent/work-area centering.
 
 The `[switcher]` table controls the focus-cycle list without introducing a UI
 toolkit. `enabled` toggles it, while `width`, `row_height`, and `max_rows` set
-bounded geometry. The list follows the selected window's output, stays inside
-small outputs, scrolls around the current selection, and reuses the active and
-inactive theme colors. These settings reload with the rest of the file.
+bounded geometry. Both X11 and Wayland render it as an anti-aliased TrueType
+card with a header counter, selection accent bar, window icons (or monogram
+badges), and workspace/minimized badges. The list follows the selected window's
+output, stays inside small outputs, scrolls around the current selection, and
+reuses the active and inactive theme colors. These settings reload with the
+rest of the file.
+
+## `[osd]`
+
+The `[osd]` table controls compact, zero-idle-cost on-screen feedback overlays
+shared across X11 and Wayland:
+
+- `key_chain` (default `true`): displays available continuation chords and
+  action labels while a multi-chord keyboard chain is active.
+- `workspace` (default `true`): briefly displays workspace indicator dots and
+  the destination workspace name on workspace switches.
+- `geometry` (default `true`): displays live window dimensions (and character
+  cells for size-increment clients such as terminals) while interactively
+  resizing.
+- `timeout_ms` (default `900`, `150..=5000`): how long transient workspace pills
+  remain visible.
+
+All four `[osd]` settings are also editable in Settings.
 
 ## `[workspaces]` and `[margins]`
 

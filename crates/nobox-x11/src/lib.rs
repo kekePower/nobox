@@ -35,6 +35,11 @@ use nobox_agent_wire::{
     RequestId as AgentRequestId, ServerMessage as AgentServerMessage, SessionId as AgentSessionId,
     Step as AgentStep,
 };
+use nobox_common::overlay::{
+    KeyChainHint, OverlayCanvas, OverlayFont, SWITCHER_CARD_PADDING, SWITCHER_HEADER_GAP,
+    SWITCHER_HEADER_HEIGHT, SWITCHER_ROW_GAP, SwitcherIcon, SwitcherItem, render_key_chain_hud,
+    render_osd_pill, render_switcher_card, switcher_card_height,
+};
 use nobox_config::{
     Action, ActionQuery, ActionQueryContext, ActionQueryTarget, ApplicationIdentity,
     ApplicationKind, ApplicationLayer, ApplicationMatcher, ApplicationSettings,
@@ -92,11 +97,11 @@ use x11rb::{
             ClientMessageEvent, ClipOrdering, Colormap, ColormapNotifyEvent, ConfigWindow,
             ConfigureNotifyEvent, ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt as _,
             CreateGCAux, CreateWindowAux, Cursor, EnterNotifyEvent, EventMask, FocusInEvent, Font,
-            Gcontext, GetWindowAttributesReply, Grab, GrabMode, GrabStatus, InputFocus,
-            KeyPressEvent, KeyReleaseEvent, LeaveNotifyEvent, MapState, ModMask, MotionNotifyEvent,
-            NotifyDetail, NotifyMode, Property, QueryFontReply, Rectangle, SELECTION_NOTIFY_EVENT,
-            Segment, SelectionNotifyEvent, SelectionRequestEvent, SetMode, StackMode,
-            UnmapNotifyEvent, Window, WindowClass,
+            Gcontext, GetWindowAttributesReply, Grab, GrabMode, GrabStatus, ImageFormat,
+            ImageOrder, InputFocus, KeyPressEvent, KeyReleaseEvent, LeaveNotifyEvent, MapState,
+            ModMask, MotionNotifyEvent, NotifyDetail, NotifyMode, Property, QueryFontReply,
+            Rectangle, SELECTION_NOTIFY_EVENT, Segment, SelectionNotifyEvent,
+            SelectionRequestEvent, SetMode, StackMode, UnmapNotifyEvent, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -344,6 +349,7 @@ pub(crate) const CONTROL_AGENT_SEMANTIC_READY: u32 = 11;
 const CONTROL_AGENT_SEMANTIC_TIMEOUT: u32 = 12;
 const CONTROL_AGENT_TEXT: u32 = 13;
 const CONTROL_PROCESS_REQUEST: u32 = 14;
+const CONTROL_OSD_TIMEOUT: u32 = 15;
 
 /// X11 event types accepted by the test extension.
 const KEY_PRESS_EVENT_TYPE: u8 = 2;
@@ -670,6 +676,7 @@ enum RuntimeRequest {
     Reload,
     SessionSave,
     KeyChainTimeout(u32),
+    OsdTimeout(u32),
     PingTimeout { client: ClientId, generation: u32 },
     SyncResizeTimeout { client: ClientId, generation: u32 },
     StartupTimeout(u32),
@@ -712,6 +719,11 @@ enum RuntimeTimerCommand {
         timeout: Duration,
     },
     CancelKeyChain,
+    ArmOsd {
+        generation: u32,
+        timeout: Duration,
+    },
+    CancelOsd,
     ArmPing {
         client: ClientId,
         generation: u32,
@@ -805,18 +817,16 @@ impl Drop for ProcessReaper {
 }
 
 fn next_runtime_deadline(
-    key_chain: Option<(u32, Instant)>,
-    agent_deadlines: [Option<Instant>; 2],
+    single_deadlines: [Option<Instant>; 4],
     agent_observations: &BTreeMap<u32, Instant>,
     agent_semantics: &BTreeMap<u32, Instant>,
     pings: &BTreeMap<ClientId, (u32, Instant)>,
     sync_resize: Option<(ClientId, u32, Instant)>,
     startups: &BTreeMap<u32, Instant>,
 ) -> Option<Instant> {
-    key_chain
-        .map(|(_, deadline)| deadline)
+    single_deadlines
         .into_iter()
-        .chain(agent_deadlines.into_iter().flatten())
+        .flatten()
         .chain(agent_observations.values().copied())
         .chain(agent_semantics.values().copied())
         .chain(pings.values().map(|(_, deadline)| *deadline))
@@ -833,6 +843,7 @@ impl RuntimeTimer {
             .stack_size(64 * 1024)
             .spawn(move || {
                 let mut key_chain = None;
+                let mut osd = None;
                 let mut agent_marker: Option<Instant> = None;
                 let mut agent_observations: BTreeMap<u32, Instant> = BTreeMap::new();
                 let mut agent_semantics: BTreeMap<u32, Instant> = BTreeMap::new();
@@ -849,6 +860,15 @@ impl RuntimeTimer {
                         if let Err(error) = control.send_data(CONTROL_KEY_CHAIN_TIMEOUT, generation)
                         {
                             warn!(%error, "could not deliver keyboard-chain timeout");
+                            break;
+                        }
+                    }
+                    if let Some((generation, deadline)) = osd
+                        && deadline <= now
+                    {
+                        osd = None;
+                        if let Err(error) = control.send_data(CONTROL_OSD_TIMEOUT, generation) {
+                            warn!(%error, "could not deliver OSD timeout");
                             break;
                         }
                     }
@@ -955,8 +975,12 @@ impl RuntimeTimer {
                     }
 
                     let deadline = next_runtime_deadline(
-                        key_chain,
-                        [agent_marker, agent_text.map(|(_, deadline)| deadline)],
+                        [
+                            key_chain.map(|(_, deadline)| deadline),
+                            osd.map(|(_, deadline)| deadline),
+                            agent_marker,
+                            agent_text.map(|(_, deadline)| deadline),
+                        ],
                         &agent_observations,
                         &agent_semantics,
                         &pings,
@@ -1012,6 +1036,11 @@ impl RuntimeTimer {
                             timeout,
                         } => key_chain = Some((generation, Instant::now() + timeout)),
                         RuntimeTimerCommand::CancelKeyChain => key_chain = None,
+                        RuntimeTimerCommand::ArmOsd {
+                            generation,
+                            timeout,
+                        } => osd = Some((generation, Instant::now() + timeout)),
+                        RuntimeTimerCommand::CancelOsd => osd = None,
                         RuntimeTimerCommand::ArmPing {
                             client,
                             generation,
@@ -1113,6 +1142,21 @@ impl RuntimeTimer {
             .map_err(|_| X11Error::TimerChannel)
     }
 
+    fn arm_osd(&self, generation: u32, timeout: Duration) -> Result<(), X11Error> {
+        self.commands
+            .send(RuntimeTimerCommand::ArmOsd {
+                generation,
+                timeout,
+            })
+            .map_err(|_| X11Error::TimerChannel)
+    }
+
+    fn cancel_osd(&self) -> Result<(), X11Error> {
+        self.commands
+            .send(RuntimeTimerCommand::CancelOsd)
+            .map_err(|_| X11Error::TimerChannel)
+    }
+
     fn arm_ping(
         &self,
         client: ClientId,
@@ -1182,6 +1226,7 @@ type KeyInput = (u8, u16);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct KeyBindingNode {
+    chord_label: String,
     children: BTreeMap<KeyInput, KeyBindingNode>,
     actions: Vec<Action>,
 }
@@ -1288,6 +1333,8 @@ pub struct WindowManager {
     title_gc: Gcontext,
     focus_indicator: FocusIndicator,
     focus_overlay: FocusOverlay,
+    osd_overlay: OsdOverlay,
+    overlay_font: RefCell<Option<Option<OverlayFont>>>,
     menu_overlay: MenuOverlay,
     menu_session: Option<MenuSession>,
     menu_keycodes: MenuKeycodes,
@@ -1951,7 +1998,7 @@ impl WindowManager {
                 0,
                 1,
                 1,
-                x_u16(config.theme.border_width.clamp(1, 8)),
+                0,
                 WindowClass::INPUT_OUTPUT,
                 0,
                 &CreateWindowAux::new()
@@ -1980,6 +2027,50 @@ impl WindowManager {
         connection.change_property32(
             x11rb::protocol::xproto::PropMode::REPLACE,
             focus_overlay_window,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
+        )?;
+
+        let osd_overlay_window = connection.generate_id()?;
+        connection
+            .create_window(
+                COPY_DEPTH_FROM_PARENT,
+                osd_overlay_window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .background_pixel(decoration_pixels.inactive_titlebar)
+                    .border_pixel(decoration_pixels.active_border)
+                    .cursor(cursors.pointer)
+                    .override_redirect(1_u32)
+                    .save_under(1_u32)
+                    .event_mask(EventMask::EXPOSURE),
+            )?
+            .check()?;
+        connection.change_property8(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            osd_overlay_window,
+            atoms._NET_WM_NAME,
+            atoms.UTF8_STRING,
+            b"nobox:osd",
+        )?;
+        connection.change_property8(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            osd_overlay_window,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"nobox-osd\0nobox\0",
+        )?;
+        connection.change_property32(
+            x11rb::protocol::xproto::PropMode::REPLACE,
+            osd_overlay_window,
             atoms._NET_WM_WINDOW_TYPE,
             AtomEnum::ATOM,
             &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
@@ -2108,6 +2199,14 @@ impl WindowManager {
                 height: 1,
                 mapped: false,
             },
+            osd_overlay: OsdOverlay {
+                window: osd_overlay_window,
+                mapped: false,
+                kind: None,
+                generation: 0,
+                canvas: None,
+            },
+            overlay_font: RefCell::new(None),
             menu_overlay: MenuOverlay {
                 window: menu_overlay_window,
                 x: 0,
@@ -2412,6 +2511,13 @@ impl WindowManager {
                         .is_some_and(|chain| chain.generation == generation)
                     {
                         self.finish_key_chain()?;
+                    }
+                }
+                Some(RuntimeRequest::OsdTimeout(generation)) => {
+                    if self.osd_overlay.generation == generation
+                        && self.osd_overlay.kind == Some(OsdKind::Workspace)
+                    {
+                        self.hide_osd_overlay()?;
                     }
                 }
                 Some(RuntimeRequest::PingTimeout { client, generation }) => {
@@ -6968,9 +7074,9 @@ impl WindowManager {
                 .key
                 .chords()
                 .iter()
-                .map(&resolve_chord)
-                .collect::<Result<Vec<_>, _>>()?;
-            insert_key_binding_variants(&mut key_bindings, &sequence, &binding.actions)?;
+                .map(|chord| Ok((chord.to_string(), resolve_chord(chord)?)))
+                .collect::<Result<Vec<_>, X11Error>>()?;
+            insert_key_binding_variants_labeled(&mut key_bindings, &sequence, &binding.actions)?;
         }
         self.chain_quit_bindings = resolve_chord(&self.config.keyboard.chain_quit_key)?;
         self.agent_kill_chord = if self.config.agent.enabled {
@@ -7348,6 +7454,9 @@ impl WindowManager {
             generation,
             Duration::from_millis(u64::from(self.config.keyboard.chain_timeout_ms)),
         )?;
+        if self.config.osd.key_chain {
+            self.show_key_chain_hud()?;
+        }
         debug!(generation, "entered X11 keyboard chain");
         Ok(())
     }
@@ -7356,6 +7465,9 @@ impl WindowManager {
         if self.key_chain.take().is_some() {
             self.runtime_timer.cancel_key_chain()?;
             self.grab_current_key_bindings()?;
+            if self.osd_overlay.kind == Some(OsdKind::KeyChain) {
+                self.hide_osd_overlay()?;
+            }
             debug!("finished X11 keyboard chain");
         }
         Ok(())
@@ -7619,6 +7731,9 @@ impl WindowManager {
                     .background_pixel(self.decoration_pixels.active_border),
             )?;
         }
+        if previous_config.theme.font != self.config.theme.font {
+            *self.overlay_font.borrow_mut() = None;
+        }
         self.connection.change_window_attributes(
             self.focus_overlay.window,
             &ChangeWindowAttributesAux::new()
@@ -7627,7 +7742,7 @@ impl WindowManager {
         )?;
         self.connection.configure_window(
             self.focus_overlay.window,
-            &ConfigureWindowAux::new().border_width(self.config.theme.border_width.clamp(1, 8)),
+            &ConfigureWindowAux::new().border_width(0),
         )?;
         self.connection.change_window_attributes(
             self.menu_overlay.window,
@@ -10733,6 +10848,9 @@ impl WindowManager {
         )?;
         self.sync_workspace_visibility()?;
         self.restore_workspace_focus(timestamp)?;
+        if self.config.osd.workspace {
+            self.show_workspace_osd(workspace)?;
+        }
         info!(workspace = workspace.index() + 1, "switched workspace");
         Ok(())
     }
@@ -11127,6 +11245,8 @@ impl WindowManager {
                     self.draw_agent_consent()?;
                 } else if event.window == self.focus_overlay.window {
                     self.draw_focus_overlay()?;
+                } else if event.window == self.osd_overlay.window {
+                    self.draw_osd_overlay()?;
                 } else if self.menu_overlay_is_visible(event.window) {
                     self.draw_menu_overlay_window(event.window)?;
                 }
@@ -13144,20 +13264,31 @@ impl WindowManager {
             |client| self.outputs.output_for(client.geometry),
         );
         let available_height = output.geometry.height.saturating_sub(40).max(1);
-        let fitting_rows = (available_height / self.config.switcher.row_height).max(1);
-        let rows = candidate_count.min(
+        let row_height = self.config.switcher.row_height;
+        let chrome_height = SWITCHER_CARD_PADDING
+            .saturating_mul(2)
+            .saturating_add(SWITCHER_HEADER_HEIGHT)
+            .saturating_add(SWITCHER_HEADER_GAP);
+        let max_row_budget = available_height
+            .saturating_sub(chrome_height)
+            .max(row_height);
+        let fitting_rows = ((max_row_budget.saturating_add(SWITCHER_ROW_GAP))
+            / row_height.saturating_add(SWITCHER_ROW_GAP).max(1))
+        .max(1);
+        let mut rows = candidate_count.min(
             usize::try_from(self.config.switcher.max_rows.min(fitting_rows)).unwrap_or(usize::MAX),
         );
+        let scrollable = candidate_count > rows;
+        if scrollable && switcher_card_height(rows, row_height, true) > available_height && rows > 1
+        {
+            rows = rows.saturating_sub(1);
+        }
         let width = self
             .config
             .switcher
             .width
             .min(output.geometry.width.saturating_sub(40).max(1));
-        let height = self
-            .config
-            .switcher
-            .row_height
-            .saturating_mul(u32::try_from(rows).unwrap_or(u32::MAX))
+        let height = switcher_card_height(rows, row_height, candidate_count > rows)
             .min(available_height)
             .max(1);
         let x = centered_axis(output.geometry.x, output.geometry.width, width);
@@ -13254,6 +13385,97 @@ impl WindowManager {
         Ok(())
     }
 
+    fn with_overlay_font<R>(&self, f: impl FnOnce(&mut Option<OverlayFont>) -> R) -> R {
+        let mut slot = self.overlay_font.borrow_mut();
+        let font = slot.get_or_insert_with(|| OverlayFont::load(&self.config.theme.font));
+        f(font)
+    }
+
+    fn blit_overlay_canvas(
+        &self,
+        window: Window,
+        canvas: &OverlayCanvas,
+    ) -> Result<bool, X11Error> {
+        let setup = self.connection.setup();
+        let screen = &setup.roots[self.screen_index];
+        let depth = screen.root_depth;
+        let Some(format) = setup.pixmap_formats.iter().find(|fmt| fmt.depth == depth) else {
+            return Ok(false);
+        };
+        let bpp = format.bits_per_pixel;
+        if bpp != 24 && bpp != 32 {
+            return Ok(false);
+        }
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|allowed| allowed.visuals.iter())
+            .find(|visual| visual.visual_id == screen.root_visual);
+        let (red_mask, green_mask, blue_mask) = visual
+            .map_or((0x00ff_0000, 0x0000_ff00, 0x0000_00ff), |visual| {
+                (visual.red_mask, visual.green_mask, visual.blue_mask)
+            });
+        let bytes_per_pixel = usize::from(bpp / 8);
+        let pad_bytes = usize::from(format.scanline_pad / 8).max(1);
+        let width_usize = usize::try_from(canvas.width).unwrap_or(1);
+        let height_usize = usize::try_from(canvas.height).unwrap_or(1);
+        let raw_stride = width_usize.saturating_mul(bytes_per_pixel);
+        let stride = raw_stride.div_ceil(pad_bytes).saturating_mul(pad_bytes);
+        let max_bytes = self
+            .connection
+            .maximum_request_bytes()
+            .saturating_sub(64)
+            .max(stride.max(1));
+        let rows_per_strip = (max_bytes / stride.max(1)).clamp(1, height_usize);
+        let msb_first = setup.image_byte_order == ImageOrder::MSB_FIRST;
+
+        let mut strip = vec![0_u8; rows_per_strip.saturating_mul(stride)];
+        let mut y = 0_usize;
+        while y < height_usize {
+            let chunk_rows = (height_usize - y).min(rows_per_strip);
+            let byte_len = chunk_rows.saturating_mul(stride);
+            strip[..byte_len].fill(0);
+            for local_y in 0..chunk_rows {
+                let src_row = (y + local_y).saturating_mul(width_usize);
+                let dst_row = local_y.saturating_mul(stride);
+                for x in 0..width_usize {
+                    let argb = canvas.pixels[src_row + x];
+                    let r = ((argb >> 16) & 0xff) as u8;
+                    let g = ((argb >> 8) & 0xff) as u8;
+                    let b = (argb & 0xff) as u8;
+                    let packed = pack_channel(r, red_mask)
+                        | pack_channel(g, green_mask)
+                        | pack_channel(b, blue_mask);
+                    let offset = dst_row + x * bytes_per_pixel;
+                    if msb_first {
+                        for idx in 0..bytes_per_pixel {
+                            let shift = (bytes_per_pixel - 1 - idx) * 8;
+                            strip[offset + idx] = ((packed >> shift) & 0xff) as u8;
+                        }
+                    } else {
+                        for idx in 0..bytes_per_pixel {
+                            strip[offset + idx] = ((packed >> (idx * 8)) & 0xff) as u8;
+                        }
+                    }
+                }
+            }
+            self.connection.put_image(
+                ImageFormat::Z_PIXMAP,
+                window,
+                self.title_gc,
+                x_dimension(canvas.width),
+                u16::try_from(chunk_rows).unwrap_or(1),
+                0,
+                i16::try_from(y).unwrap_or(i16::MAX),
+                0,
+                depth,
+                &strip[..byte_len],
+            )?;
+            y += chunk_rows;
+        }
+        Ok(true)
+    }
+
     fn draw_focus_overlay(&self) -> Result<(), X11Error> {
         if !self.focus_overlay.mapped {
             return Ok(());
@@ -13264,11 +13486,111 @@ impl WindowManager {
         let Some(selected) = cycle.index else {
             return Ok(());
         };
-        let fitting_rows = (self.focus_overlay.height / self.config.switcher.row_height).max(1);
-        let rows = cycle.candidates.len().min(
+        let row_height = self.config.switcher.row_height;
+        let chrome_height = SWITCHER_CARD_PADDING
+            .saturating_mul(2)
+            .saturating_add(SWITCHER_HEADER_HEIGHT)
+            .saturating_add(SWITCHER_HEADER_GAP);
+        let body_h = self
+            .focus_overlay
+            .height
+            .saturating_sub(chrome_height)
+            .max(row_height);
+        let mut fitting_rows = ((body_h.saturating_add(SWITCHER_ROW_GAP))
+            / row_height.saturating_add(SWITCHER_ROW_GAP).max(1))
+        .max(1);
+        let mut rows = cycle.candidates.len().min(
             usize::try_from(self.config.switcher.max_rows.min(fitting_rows)).unwrap_or(usize::MAX),
         );
+        if cycle.candidates.len() > rows
+            && switcher_card_height(rows, row_height, true) > self.focus_overlay.height
+            && rows > 1
+        {
+            fitting_rows = fitting_rows.saturating_sub(1).max(1);
+            rows = cycle.candidates.len().min(
+                usize::try_from(self.config.switcher.max_rows.min(fitting_rows))
+                    .unwrap_or(usize::MAX),
+            );
+        }
         let start = focus_cycle_visible_start(cycle.candidates.len(), selected, rows);
+        let active_workspace = self.clients.current_workspace();
+
+        let mut badges: Vec<Option<String>> = Vec::with_capacity(rows);
+        for candidate in &cycle.candidates[start..start + rows] {
+            let badge = self.clients.get(*candidate).and_then(|client| {
+                if client.iconic {
+                    Some("min".to_owned())
+                } else {
+                    match client.workspace {
+                        WorkspaceAssignment::All => Some("all".to_owned()),
+                        WorkspaceAssignment::Workspace(ws) if ws != active_workspace => {
+                            Some(format!("WS {}", ws.index() + 1))
+                        }
+                        WorkspaceAssignment::Workspace(_) => None,
+                    }
+                }
+            });
+            badges.push(badge);
+        }
+
+        let mut items = Vec::with_capacity(rows);
+        for (row, candidate) in cycle.candidates[start..start + rows].iter().enumerate() {
+            let candidate_index = start + row;
+            let title = self.titles.get(candidate).map_or("(untitled)", |title| {
+                if title.is_empty() {
+                    "(untitled)"
+                } else {
+                    title.as_str()
+                }
+            });
+            let app_class = self
+                .application_identities
+                .get(candidate)
+                .map_or("", |identity| {
+                    if !identity.class.is_empty() {
+                        identity.class.as_str()
+                    } else {
+                        identity.name.as_str()
+                    }
+                });
+            let client = self.clients.get(*candidate);
+            let icon = self.icons.get(candidate).and_then(|icon| {
+                (!icon.pixels.is_empty()).then_some(SwitcherIcon {
+                    width: icon.render_width,
+                    height: icon.render_height,
+                    pixels: &icon.pixels,
+                })
+            });
+            items.push(SwitcherItem {
+                title,
+                app_class,
+                badge: badges[row].as_deref(),
+                selected: candidate_index == selected,
+                iconic: client.is_some_and(|c| c.iconic),
+                urgent: client.is_some_and(|c| c.presentation.urgent),
+                icon,
+            });
+        }
+
+        let canvas = self.with_overlay_font(|font| {
+            render_switcher_card(
+                &self.config.theme,
+                font,
+                self.focus_overlay.width,
+                row_height,
+                &items,
+                selected,
+                cycle.candidates.len(),
+                start > 0,
+                start + rows < cycle.candidates.len(),
+                false,
+            )
+        });
+        if self.blit_overlay_canvas(self.focus_overlay.window, &canvas)? {
+            return Ok(());
+        }
+
+        // Core X11 fallback for non-truecolor visuals.
         self.connection.change_gc(
             self.title_gc,
             &ChangeGCAux::new().foreground(self.decoration_pixels.inactive_titlebar),
@@ -13283,7 +13605,6 @@ impl WindowManager {
                 height: x_dimension(self.focus_overlay.height),
             }],
         )?;
-        let row_height = self.config.switcher.row_height;
         for (row, candidate) in cycle.candidates[start..start + rows].iter().enumerate() {
             let candidate_index = start + row;
             let background = if candidate_index == selected {
@@ -13334,6 +13655,230 @@ impl WindowManager {
             )?;
         }
         Ok(())
+    }
+
+    fn key_chain_hud_hints(&self) -> (String, Vec<KeyChainHint>) {
+        let mut prefix_parts = Vec::new();
+        let mut node = &self.key_bindings;
+        if let Some(chain) = &self.key_chain {
+            for input in &chain.path {
+                if let Some(next) = node.children.get(input) {
+                    if !next.chord_label.is_empty() {
+                        prefix_parts.push(next.chord_label.as_str());
+                    }
+                    node = next;
+                }
+            }
+        }
+        let prefix = if prefix_parts.is_empty() {
+            "Chain".to_owned()
+        } else {
+            prefix_parts.join(" ")
+        };
+        let mut unique = BTreeMap::<String, KeyChainHint>::new();
+        for child in node.children.values() {
+            if child.chord_label.is_empty() || unique.contains_key(&child.chord_label) {
+                continue;
+            }
+            let (label, is_prefix) = if !child.actions.is_empty() {
+                let first = child.actions[0].short_label();
+                if child.actions.len() > 1 {
+                    (format!("{first} +{}", child.actions.len() - 1), false)
+                } else {
+                    (first, false)
+                }
+            } else {
+                let sub_count = child
+                    .children
+                    .values()
+                    .map(|grandchild| grandchild.chord_label.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                (format!("+{sub_count} more…"), true)
+            };
+            unique.insert(
+                child.chord_label.clone(),
+                KeyChainHint {
+                    chord: child.chord_label.clone(),
+                    label,
+                    is_prefix,
+                },
+            );
+        }
+        (prefix, unique.into_values().collect())
+    }
+
+    fn show_osd_canvas(
+        &mut self,
+        kind: OsdKind,
+        x: i32,
+        y: i32,
+        canvas: OverlayCanvas,
+        timeout_ms: Option<u32>,
+    ) -> Result<(), X11Error> {
+        let width = canvas.width;
+        let height = canvas.height;
+        self.connection.configure_window(
+            self.osd_overlay.window,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height)
+                .stack_mode(StackMode::ABOVE),
+        )?;
+        self.osd_overlay.kind = Some(kind);
+        self.osd_overlay.canvas = Some(canvas);
+        if !self.osd_overlay.mapped {
+            self.connection.map_window(self.osd_overlay.window)?;
+            self.osd_overlay.mapped = true;
+        }
+        self.draw_osd_overlay()?;
+        self.osd_overlay.generation = self.osd_overlay.generation.wrapping_add(1);
+        if let Some(ms) = timeout_ms {
+            self.runtime_timer.arm_osd(
+                self.osd_overlay.generation,
+                Duration::from_millis(u64::from(ms)),
+            )?;
+        } else {
+            self.runtime_timer.cancel_osd()?;
+        }
+        Ok(())
+    }
+
+    fn draw_osd_overlay(&self) -> Result<(), X11Error> {
+        if !self.osd_overlay.mapped {
+            return Ok(());
+        }
+        let Some(canvas) = &self.osd_overlay.canvas else {
+            return Ok(());
+        };
+        let _ = self.blit_overlay_canvas(self.osd_overlay.window, canvas)?;
+        Ok(())
+    }
+
+    fn hide_osd_overlay(&mut self) -> Result<(), X11Error> {
+        self.runtime_timer.cancel_osd()?;
+        self.osd_overlay.kind = None;
+        self.osd_overlay.canvas = None;
+        if self.osd_overlay.mapped {
+            self.connection.unmap_window(self.osd_overlay.window)?;
+            self.osd_overlay.mapped = false;
+        }
+        Ok(())
+    }
+
+    fn show_key_chain_hud(&mut self) -> Result<(), X11Error> {
+        let (prefix, hints) = self.key_chain_hud_hints();
+        if hints.is_empty() {
+            return self.hide_osd_overlay();
+        }
+        let output = self
+            .clients
+            .focused()
+            .and_then(|id| self.clients.get(id))
+            .map_or_else(
+                || self.outputs.primary(),
+                |client| self.outputs.output_for(client.geometry),
+            );
+        let max_width = output.geometry.width.saturating_sub(48).min(480);
+        let quit_label = self.config.keyboard.chain_quit_key.to_string();
+        let canvas = self.with_overlay_font(|font| {
+            render_key_chain_hud(
+                &self.config.theme,
+                font,
+                &prefix,
+                &quit_label,
+                &hints,
+                max_width,
+                false,
+            )
+        });
+        let x = centered_axis(output.geometry.x, output.geometry.width, canvas.width);
+        let bottom = output
+            .geometry
+            .y
+            .saturating_add(i32::try_from(output.geometry.height).unwrap_or(i32::MAX));
+        let y = bottom
+            .saturating_sub(i32::try_from(canvas.height.saturating_add(36)).unwrap_or(i32::MAX))
+            .max(output.geometry.y.saturating_add(20));
+        self.show_osd_canvas(OsdKind::KeyChain, x, y, canvas, None)
+    }
+
+    fn show_workspace_osd(&mut self, workspace: WorkspaceId) -> Result<(), X11Error> {
+        let index = usize::try_from(workspace.index()).unwrap_or(0);
+        let count = usize::try_from(self.clients.workspace_count()).unwrap_or(1);
+        let name = self
+            .config
+            .workspaces
+            .names
+            .get(index)
+            .map_or("Workspace", String::as_str);
+        let primary = format!("{} · {name}", index + 1);
+        let output = self.outputs.primary();
+        let canvas = self.with_overlay_font(|font| {
+            render_osd_pill(
+                &self.config.theme,
+                font,
+                &primary,
+                None,
+                Some((index, count)),
+                false,
+            )
+        });
+        let x = centered_axis(output.geometry.x, output.geometry.width, canvas.width);
+        let bottom = output
+            .geometry
+            .y
+            .saturating_add(i32::try_from(output.geometry.height).unwrap_or(i32::MAX));
+        let y = bottom
+            .saturating_sub(i32::try_from(canvas.height.saturating_add(44)).unwrap_or(i32::MAX))
+            .max(output.geometry.y.saturating_add(20));
+        self.show_osd_canvas(
+            OsdKind::Workspace,
+            x,
+            y,
+            canvas,
+            Some(self.config.osd.timeout_ms),
+        )
+    }
+
+    fn show_geometry_osd(&mut self, id: ClientId, geometry: Geometry) -> Result<(), X11Error> {
+        let primary = format!("{} × {}", geometry.width, geometry.height);
+        let secondary = self.clients.get(id).and_then(|client| {
+            let inc = client.size_hints.increment?;
+            if inc.width <= 1 && inc.height <= 1 {
+                return None;
+            }
+            let base = client.size_hints.base.unwrap_or(Size::new(0, 0));
+            let cols = geometry
+                .width
+                .saturating_sub(base.width)
+                .checked_div(inc.width.max(1))?;
+            let rows = geometry
+                .height
+                .saturating_sub(base.height)
+                .checked_div(inc.height.max(1))?;
+            Some(format!("{cols} × {rows}"))
+        });
+        let canvas = self.with_overlay_font(|font| {
+            render_osd_pill(
+                &self.config.theme,
+                font,
+                &primary,
+                secondary.as_deref(),
+                None,
+                false,
+            )
+        });
+        let extents = self
+            .frames
+            .get(&id)
+            .map_or_else(DecorationExtents::default, |frame| frame.extents);
+        let outer = extents.outer_geometry(geometry);
+        let x = centered_axis(outer.x, outer.width, canvas.width);
+        let y = centered_axis(outer.y, outer.height, canvas.height);
+        self.show_osd_canvas(OsdKind::Geometry, x, y, canvas, None)
     }
 
     fn hide_focus_overlay(&mut self) -> Result<(), X11Error> {
@@ -17589,7 +18134,11 @@ impl WindowManager {
                         resistance: 0,
                     },
                 );
-                self.apply_drag_geometry(id, geometry, timestamp)
+                self.apply_drag_geometry(id, geometry, timestamp)?;
+                if self.config.osd.geometry {
+                    self.show_geometry_osd(id, geometry)?;
+                }
+                Ok(())
             }
         }
     }
@@ -17697,6 +18246,9 @@ impl WindowManager {
                 ),
             };
             self.apply_drag_geometry(id, geometry, self.last_timestamp)?;
+            if matches!(drag.kind, DragKind::Resize(_)) && self.config.osd.geometry {
+                self.show_geometry_osd(id, geometry)?;
+            }
         }
         if matches!(drag.kind, DragKind::Move) && !drag.keyboard && self.config.mouse.edge_snap {
             let next_preview = self.clients.get(id).copied().and_then(|client| {
@@ -17924,6 +18476,9 @@ impl WindowManager {
         );
         if let Some(geometry) = pending {
             self.apply_drag_geometry(id, geometry, self.last_timestamp)?;
+            if matches!(drag.kind, DragKind::Resize(_)) && self.config.osd.geometry {
+                self.show_geometry_osd(id, geometry)?;
+            }
         }
         Ok(())
     }
@@ -17941,6 +18496,9 @@ impl WindowManager {
         };
         if drag.snap_preview.is_some() {
             self.hide_focus_indicator()?;
+        }
+        if self.osd_overlay.kind == Some(OsdKind::Geometry) {
+            self.hide_osd_overlay()?;
         }
         let id = client_id(drag.window);
         if let Some(sync) = drag.sync {
@@ -18012,6 +18570,9 @@ impl WindowManager {
         };
         if drag.snap_preview.is_some() {
             self.hide_focus_indicator()?;
+        }
+        if self.osd_overlay.kind == Some(OsdKind::Geometry) {
+            self.hide_osd_overlay()?;
         }
         let id = client_id(drag.window);
         if let Some(sync) = drag.sync {
@@ -18870,6 +19431,9 @@ struct Relationships {
 struct ClientIcon {
     width: u32,
     height: u32,
+    render_width: u32,
+    render_height: u32,
+    pixels: Box<[u32]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18925,6 +19489,21 @@ struct FocusOverlay {
     width: u32,
     height: u32,
     mapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OsdKind {
+    KeyChain,
+    Workspace,
+    Geometry,
+}
+
+struct OsdOverlay {
+    window: Window,
+    mapped: bool,
+    kind: Option<OsdKind>,
+    generation: u32,
+    canvas: Option<OverlayCanvas>,
 }
 
 #[derive(Clone, Copy)]
@@ -19608,6 +20187,7 @@ fn runtime_request(data: [u32; 5], expected_cookie: RuntimeCookie) -> Option<Run
         CONTROL_AGENT_SEMANTIC_TIMEOUT => Some(RuntimeRequest::AgentSemanticTimeout(value)),
         CONTROL_AGENT_TEXT => Some(RuntimeRequest::AgentText(value)),
         CONTROL_PROCESS_REQUEST => Some(RuntimeRequest::ProcessControl),
+        CONTROL_OSD_TIMEOUT => Some(RuntimeRequest::OsdTimeout(value)),
         _ => None,
     }
 }
@@ -19859,6 +20439,35 @@ const fn showing_desktop_request(value: u32) -> Option<bool> {
     }
 }
 
+fn pack_channel(value: u8, mask: u32) -> u32 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let scaled = (u32::from(value) * max_val + 127) / 255;
+    (scaled << shift) & mask
+}
+
+fn downsample_icon_pixels(width: u32, height: u32, src: &[u32]) -> (u32, u32, Box<[u32]>) {
+    const MAX_STORED_ICON_SIDE: u32 = 32;
+    if width <= MAX_STORED_ICON_SIDE && height <= MAX_STORED_ICON_SIDE {
+        return (width, height, src.to_vec().into_boxed_slice());
+    }
+    let long = width.max(height);
+    let dst_w = ((width.saturating_mul(MAX_STORED_ICON_SIDE)) / long).max(1);
+    let dst_h = ((height.saturating_mul(MAX_STORED_ICON_SIDE)) / long).max(1);
+    let mut dst = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
+    for dy in 0..dst_h {
+        let sy = (dy.saturating_mul(height) / dst_h).min(height - 1);
+        for dx in 0..dst_w {
+            let sx = (dx.saturating_mul(width) / dst_w).min(width - 1);
+            dst.push(src[(sy as usize) * (width as usize) + (sx as usize)]);
+        }
+    }
+    (dst_w, dst_h, dst.into_boxed_slice())
+}
+
 fn parse_client_icon(
     mut values: impl Iterator<Item = u32>,
     preferred_size: u32,
@@ -19869,14 +20478,11 @@ fn parse_client_icon(
         let Ok(count) = usize::try_from(u64::from(width) * u64::from(height)) else {
             break;
         };
-        if count > 0 && values.nth(count - 1).is_none() {
-            break;
-        }
-        if width > 0
+        let valid_dims = width > 0
             && height > 0
             && width <= MAX_CLIENT_ICON_DIMENSION
-            && height <= MAX_CLIENT_ICON_DIMENSION
-        {
+            && height <= MAX_CLIENT_ICON_DIMENSION;
+        if valid_dims {
             let size = width.max(height);
             let score = (
                 size.abs_diff(preferred_size),
@@ -19884,9 +20490,28 @@ fn parse_client_icon(
                 u32::MAX - size,
             );
             if best_score.is_none_or(|current| score < current) {
-                best = Some(ClientIcon { width, height });
+                let mut raw = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let Some(pixel) = values.next() else {
+                        return best;
+                    };
+                    raw.push(pixel);
+                }
+                let (render_width, render_height, pixels) =
+                    downsample_icon_pixels(width, height, &raw);
+                best = Some(ClientIcon {
+                    width,
+                    height,
+                    render_width,
+                    render_height,
+                    pixels,
+                });
                 best_score = Some(score);
+                continue;
             }
+        }
+        if count > 0 && values.nth(count - 1).is_none() {
+            break;
         }
     }
     best
@@ -20928,12 +21553,12 @@ fn canonical_agent_key_name(name: &str) -> &str {
     }
 }
 
-fn insert_key_binding_variants(
+fn insert_key_binding_variants_labeled(
     node: &mut KeyBindingNode,
-    sequence: &[Vec<KeyInput>],
+    sequence: &[(String, Vec<KeyInput>)],
     actions: &[Action],
 ) -> Result<(), X11Error> {
-    let Some((inputs, remaining)) = sequence.split_first() else {
+    let Some(((label, inputs), remaining)) = sequence.split_first() else {
         if !node.actions.is_empty() || !node.children.is_empty() {
             return Err(X11Error::ConflictingKeyGrab);
         }
@@ -20944,9 +21569,26 @@ fn insert_key_binding_variants(
         return Err(X11Error::ConflictingKeyGrab);
     }
     for input in inputs {
-        insert_key_binding_variants(node.children.entry(*input).or_default(), remaining, actions)?;
+        let child = node.children.entry(*input).or_default();
+        if child.chord_label.is_empty() {
+            child.chord_label.clone_from(label);
+        }
+        insert_key_binding_variants_labeled(child, remaining, actions)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn insert_key_binding_variants(
+    node: &mut KeyBindingNode,
+    sequence: &[Vec<KeyInput>],
+    actions: &[Action],
+) -> Result<(), X11Error> {
+    let labeled: Vec<(String, Vec<KeyInput>)> = sequence
+        .iter()
+        .map(|inputs| (String::new(), inputs.clone()))
+        .collect();
+    insert_key_binding_variants_labeled(node, &labeled, actions)
 }
 
 fn keycodes_for_raw_symbol(
@@ -23357,8 +23999,7 @@ mod tests {
         let startups = BTreeMap::new();
 
         let deadline = next_runtime_deadline(
-            None,
-            [Some(marker), None],
+            [None, None, Some(marker), None],
             &observations,
             &semantics,
             &pings,

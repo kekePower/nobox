@@ -52,6 +52,8 @@ pub struct Config {
     pub focus: FocusConfig,
     /// On-screen focus-cycle presentation.
     pub switcher: SwitcherConfig,
+    /// Compact on-screen feedback overlays for key chains, workspaces, and resizing.
+    pub osd: OsdConfig,
     /// Shared menu definitions and presentation bounds.
     pub menu: MenuConfig,
     /// Optional external panel presentation and components.
@@ -502,6 +504,9 @@ impl Config {
             return Err(ConfigError::InvalidDoubleClickTime(
                 self.mouse.double_click_ms,
             ));
+        }
+        if !(150..=5_000).contains(&self.osd.timeout_ms) {
+            return Err(ConfigError::InvalidOsdTimeout(self.osd.timeout_ms));
         }
         if self.mouse.compatibility_modifiers.len() > 4 {
             return Err(ConfigError::TooManyMouseCompatibilityModifiers(
@@ -2009,6 +2014,31 @@ impl Default for SwitcherConfig {
     }
 }
 
+/// Compact on-screen feedback overlays for key chains, workspace switches, and resizing.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OsdConfig {
+    /// Show available next chords while a multi-chord key chain is active.
+    pub key_chain: bool,
+    /// Briefly show the active workspace name and indicator dots when switching workspaces.
+    pub workspace: bool,
+    /// Show live dimensions while interactively resizing a window.
+    pub geometry: bool,
+    /// Duration in milliseconds before transient OSD pills auto-hide.
+    pub timeout_ms: u32,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self {
+            key_chain: true,
+            workspace: true,
+            geometry: true,
+            timeout_ms: 900,
+        }
+    }
+}
+
 /// Menu presentation bounds and named definitions shared by every backend.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -3404,6 +3434,103 @@ pub enum Action {
         #[serde(default = "default_true")]
         prompt: bool,
     },
+}
+
+impl Action {
+    /// Returns a concise human-readable label suitable for the key-chain HUD.
+    #[must_use]
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Execute { command, .. } => {
+                let first = command.split_whitespace().next().unwrap_or("command");
+                let base = Path::new(first)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(first);
+                format!("Run {base}")
+            }
+            Self::LaunchTerminal => "Terminal".to_owned(),
+            Self::Screenshot { target } => match target {
+                ScreenshotTarget::Screen => "Screenshot".to_owned(),
+                ScreenshotTarget::Window => "Window Screenshot".to_owned(),
+            },
+            Self::ShowMenu { menu } => format!("Menu: {menu}"),
+            Self::ToggleScratchpad { name } => format!("Scratchpad: {name}"),
+            Self::Reconfigure => "Reload Config".to_owned(),
+            Self::Restart { .. } => "Restart".to_owned(),
+            Self::SessionLogout { .. } => "Log Out".to_owned(),
+            Self::Debug { .. } => "Debug Log".to_owned(),
+            Self::If { .. } => "Conditional".to_owned(),
+            Self::ForEach { .. } => "For Each".to_owned(),
+            Self::Stop => "Stop".to_owned(),
+            Self::Close => "Close Window".to_owned(),
+            Self::Kill => "Kill Window".to_owned(),
+            Self::Focus { .. } => "Focus".to_owned(),
+            Self::FocusToBottom => "Focus to Bottom".to_owned(),
+            Self::Unfocus => "Unfocus".to_owned(),
+            Self::FocusFallback => "Focus Fallback".to_owned(),
+            Self::Raise => "Raise".to_owned(),
+            Self::Lower => "Lower".to_owned(),
+            Self::RaiseLower => "Raise / Lower".to_owned(),
+            Self::Minimize => "Minimize".to_owned(),
+            Self::Maximize { direction } => match direction {
+                MaximizeDirection::Both => "Maximize".to_owned(),
+                MaximizeDirection::Horizontal => "Maximize Horiz".to_owned(),
+                MaximizeDirection::Vertical => "Maximize Vert".to_owned(),
+            },
+            Self::Unmaximize { .. } => "Unmaximize".to_owned(),
+            Self::ToggleMaximize => "Toggle Maximize".to_owned(),
+            Self::ToggleMaximizeHorizontal => "Maximize Horiz".to_owned(),
+            Self::ToggleMaximizeVertical => "Maximize Vert".to_owned(),
+            Self::ToggleFullscreen => "Fullscreen".to_owned(),
+            Self::ToggleAlwaysOnTop => "Always on Top".to_owned(),
+            Self::ToggleAlwaysOnBottom => "Always on Bottom".to_owned(),
+            Self::SendToLayer { layer } => format!("Layer: {layer:?}"),
+            Self::Decorate => "Show Borders".to_owned(),
+            Self::Undecorate => "Hide Borders".to_owned(),
+            Self::ToggleDecorations => "Toggle Borders".to_owned(),
+            Self::ToggleSticky => "Toggle Sticky".to_owned(),
+            Self::Shade => "Shade".to_owned(),
+            Self::Unshade => "Unshade".to_owned(),
+            Self::ToggleShade => "Toggle Shade".to_owned(),
+            Self::ShadeLower => "Shade / Lower".to_owned(),
+            Self::UnshadeRaise => "Unshade / Raise".to_owned(),
+            Self::ToggleShowDesktop { .. } => "Show Desktop".to_owned(),
+            Self::Move => "Move Window".to_owned(),
+            Self::Resize { .. } => "Resize Window".to_owned(),
+            Self::MoveRelative { .. } => "Move Relative".to_owned(),
+            Self::ResizeRelative { .. } => "Resize Relative".to_owned(),
+            Self::MoveToEdge { direction } => format!("Move {direction:?}"),
+            Self::GrowToEdge { direction } => format!("Grow {direction:?}"),
+            Self::GrowToFill => "Grow to Fill".to_owned(),
+            Self::ShrinkToEdge { direction } => format!("Shrink {direction:?}"),
+            Self::MoveResizeTo { .. } => "Place Window".to_owned(),
+            Self::MoveToCenter { .. } => "Center Window".to_owned(),
+            Self::FocusDirection { direction } => format!("Focus {direction:?}"),
+            Self::CycleDirection { direction } => format!("Cycle {direction:?}"),
+            Self::NextWindow => "Next Window".to_owned(),
+            Self::PreviousWindow => "Previous Window".to_owned(),
+            Self::PreviousWorkspace => "Previous Workspace".to_owned(),
+            Self::NextWorkspace => "Next Workspace".to_owned(),
+            Self::LastWorkspace => "Last Workspace".to_owned(),
+            Self::AddWorkspace { .. } => "Add Workspace".to_owned(),
+            Self::RemoveWorkspace { .. } => "Remove Workspace".to_owned(),
+            Self::WorkspaceLeft { .. } => "Workspace Left".to_owned(),
+            Self::WorkspaceRight { .. } => "Workspace Right".to_owned(),
+            Self::WorkspaceUp { .. } => "Workspace Up".to_owned(),
+            Self::WorkspaceDown { .. } => "Workspace Down".to_owned(),
+            Self::SwitchWorkspace { workspace } => format!("Workspace {workspace}"),
+            Self::MoveToWorkspace { workspace, .. } => format!("Send to WS {workspace}"),
+            Self::MoveToPreviousWorkspace { .. } => "Send to Prev WS".to_owned(),
+            Self::MoveToNextWorkspace { .. } => "Send to Next WS".to_owned(),
+            Self::MoveToLastWorkspace { .. } => "Send to Last WS".to_owned(),
+            Self::MoveToWorkspaceLeft { .. } => "Send WS Left".to_owned(),
+            Self::MoveToWorkspaceRight { .. } => "Send WS Right".to_owned(),
+            Self::MoveToWorkspaceUp { .. } => "Send WS Up".to_owned(),
+            Self::MoveToWorkspaceDown { .. } => "Send WS Down".to_owned(),
+            Self::Exit { .. } => "Exit Nobox".to_owned(),
+        }
+    }
 }
 
 /// Target selected by a configured screenshot action.
@@ -5034,6 +5161,9 @@ pub enum ConfigError {
         /// Missing scratchpad identifier.
         name: String,
     },
+    /// Keep OSD auto-hide timeouts readable and bounded.
+    #[error("OSD timeout {0}ms must be between 150 and 5000 ms")]
+    InvalidOsdTimeout(u32),
 }
 
 /// Error returned for a malformed `#RRGGBB` color.
@@ -6818,5 +6948,41 @@ match = { name = "y" }
             ),
             Err(ConfigError::DuplicateScratchpadName(ref name)) if name == "term"
         ));
+    }
+
+    #[test]
+    fn osd_configuration_defaults_and_bounds_are_validated() {
+        let defaults = Config::default().osd;
+        assert!(defaults.key_chain);
+        assert!(defaults.workspace);
+        assert!(defaults.geometry);
+        assert_eq!(defaults.timeout_ms, 900);
+
+        let custom = Config::parse(
+            "[osd]\nkey_chain = false\nworkspace = true\ngeometry = false\ntimeout_ms = 400",
+        )
+        .expect("valid custom osd config");
+        assert!(!custom.osd.key_chain);
+        assert!(custom.osd.workspace);
+        assert!(!custom.osd.geometry);
+        assert_eq!(custom.osd.timeout_ms, 400);
+
+        assert!(matches!(
+            Config::parse("[osd]\ntimeout_ms = 50"),
+            Err(ConfigError::InvalidOsdTimeout(50))
+        ));
+        assert!(matches!(
+            Config::parse("[osd]\ntimeout_ms = 5001"),
+            Err(ConfigError::InvalidOsdTimeout(5001))
+        ));
+
+        assert_eq!(
+            Action::ToggleScratchpad {
+                name: "term".to_owned(),
+            }
+            .short_label(),
+            "Scratchpad: term"
+        );
+        assert_eq!(Action::ToggleFullscreen.short_label(), "Fullscreen");
     }
 }

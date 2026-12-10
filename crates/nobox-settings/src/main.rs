@@ -595,6 +595,41 @@ fn build_windows_page(state: &Rc<UiState>, config: &Config) -> gtk::Box {
         32,
         1,
     );
+    add_switch(
+        &overlays,
+        state,
+        SettingKey::OsdKeyChain,
+        "Show key-chain HUD hints",
+        "",
+        config.osd.key_chain,
+    );
+    add_switch(
+        &overlays,
+        state,
+        SettingKey::OsdWorkspace,
+        "Show workspace switch OSD",
+        "",
+        config.osd.workspace,
+    );
+    add_switch(
+        &overlays,
+        state,
+        SettingKey::OsdGeometry,
+        "Show resize dimension OSD",
+        "",
+        config.osd.geometry,
+    );
+    add_spin(
+        &overlays,
+        state,
+        SettingKey::OsdTimeoutMs,
+        "OSD duration (ms)",
+        "",
+        config.osd.timeout_ms,
+        150,
+        5_000,
+        50,
+    );
     add_spin(
         &overlays,
         state,

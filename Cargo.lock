@@ -1772,10 +1772,12 @@ dependencies = [
 
 [[package]]
 name = "nobox-common"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
+ "fontdb",
+ "fontdue",
  "nobox-config",
  "nobox-runtime",
  "signal-hook",
@@ -1785,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-config"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "jiff",
  "nobox-agent-wire",
@@ -1848,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-settings"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "clap",
  "gtk4",
@@ -1861,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-wayland"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1892,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "nobox-x11"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "nobox-agent-seat",

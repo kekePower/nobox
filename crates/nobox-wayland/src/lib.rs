@@ -58,6 +58,11 @@ use nobox_agent_wire::{
     ProtocolError as AgentError, Reply as AgentReply, RequestId as AgentRequestId,
     ServerMessage as AgentServerMessage, Step as AgentStep,
 };
+use nobox_common::overlay::{
+    KeyChainHint, OverlayFont, SWITCHER_CARD_PADDING, SWITCHER_HEADER_GAP, SWITCHER_HEADER_HEIGHT,
+    SWITCHER_ROW_GAP, SwitcherItem, render_key_chain_hud, render_osd_pill, render_switcher_card,
+    switcher_card_height,
+};
 use nobox_config::{
     Action, ActionQuery, ActionQueryContext, ActionQueryTarget, ApplicationIdentity,
     ApplicationKind, ApplicationLayer, ApplicationMatcher, ApplicationWorkspace, AxisPosition,
@@ -4268,6 +4273,9 @@ struct Compositor {
     application_catalog: RefCell<Option<ApplicationCatalog>>,
     scratchpad_clients: BTreeMap<String, PolicyClientId>,
     pending_scratchpads: BTreeMap<String, Instant>,
+    workspace_osd: Option<WorkspaceOsd>,
+    overlay_font: RefCell<Option<Option<OverlayFont>>>,
+    overlay_buffer_cache: RefCell<Option<CachedOverlayCard>>,
     child_reaper: ChildReaper,
     clients: ClientSet,
     agent_state: AgentState,
@@ -4527,6 +4535,9 @@ impl Compositor {
             application_catalog: RefCell::new(None),
             scratchpad_clients: BTreeMap::new(),
             pending_scratchpads: BTreeMap::new(),
+            workspace_osd: None,
+            overlay_font: RefCell::new(None),
+            overlay_buffer_cache: RefCell::new(None),
             child_reaper: ChildReaper::new(),
             clients,
             agent_state: AgentState::new(),
@@ -5077,7 +5088,9 @@ impl Compositor {
         if config.theme.font != self.config.theme.font {
             self.text_renderer = load_text_renderer(&config.theme.font);
             self.font_generation = self.font_generation.wrapping_add(1);
+            *self.overlay_font.borrow_mut() = None;
         }
+        *self.overlay_buffer_cache.borrow_mut() = None;
         self.clients
             .set_workspace_count(u32::try_from(config.workspaces.names.len()).unwrap_or(1));
         self.clients
@@ -5537,6 +5550,22 @@ impl Compositor {
 
     fn process_idle_lifecycle(&mut self) {
         let now = Instant::now();
+        if self
+            .key_chain
+            .as_ref()
+            .is_some_and(|chain| now >= chain.deadline)
+        {
+            self.key_chain = None;
+            self.redraw_needed = true;
+        }
+        if self
+            .workspace_osd
+            .as_ref()
+            .is_some_and(|osd| now >= osd.deadline)
+        {
+            self.workspace_osd = None;
+            self.redraw_needed = true;
+        }
         self.refresh_idle_inhibition(now);
         for notification in self.idle_notifications.values_mut() {
             if notification.idle
@@ -7973,7 +8002,15 @@ impl Compositor {
     }
 
     fn resolve_binding_press(&mut self, input: &BindingInput) -> BindingOutcome {
-        resolve_configured_binding(&self.config, &mut self.key_chain, input)
+        let had_chain = self.key_chain.is_some();
+        let prev_depth = self.key_chain.as_ref().map(|c| c.depth);
+        let outcome = resolve_configured_binding(&self.config, &mut self.key_chain, input);
+        if had_chain != self.key_chain.is_some()
+            || prev_depth != self.key_chain.as_ref().map(|c| c.depth)
+        {
+            self.redraw_needed = true;
+        }
+        outcome
     }
 
     fn handle_menu_key(&mut self, input: &BindingInput, time: u32) {
@@ -13168,6 +13205,14 @@ impl Compositor {
         if self.clients.switch_workspace(workspace) {
             self.sync_workspace_protocol();
             self.sync_focus_and_stacking();
+            if self.config.osd.workspace {
+                self.workspace_osd = Some(WorkspaceOsd {
+                    workspace,
+                    deadline: Instant::now()
+                        + Duration::from_millis(u64::from(self.config.osd.timeout_ms)),
+                });
+                self.redraw_needed = true;
+            }
         }
     }
 
@@ -13412,6 +13457,12 @@ impl Compositor {
                 .collect::<Vec<_>>()
         };
         let mut elements = Vec::new();
+        self.append_overlay_card_elements(
+            renderer,
+            output_geometry.loc,
+            output_scale,
+            &mut elements,
+        );
         for wanted in [WlrLayer::Overlay, WlrLayer::Top] {
             for (layer, _kind, location) in layers.iter().filter(|(_, kind, _)| *kind == wanted) {
                 elements.extend(
@@ -14034,9 +14085,6 @@ impl Compositor {
     }
 
     fn switcher_elements(&self) -> Vec<SolidColorRenderElement> {
-        const BORDER: u32 = 2;
-        const OUTER_MARGIN: u32 = 40;
-
         let Some(cycle) = self
             .focus_cycle
             .as_ref()
@@ -14047,41 +14095,7 @@ impl Compositor {
         if cycle.candidates.is_empty() || cycle.index >= cycle.candidates.len() {
             return Vec::new();
         }
-        let bounds = self.work_area();
-        let row_height = self.config.switcher.row_height.max(1);
-        let available_height = bounds.height.saturating_sub(OUTER_MARGIN).max(1);
-        let fitting_rows = available_height
-            .saturating_sub(BORDER.saturating_mul(2))
-            .saturating_div(row_height)
-            .max(1);
-        let rows = cycle.candidates.len().min(
-            usize::try_from(self.config.switcher.max_rows.min(fitting_rows)).unwrap_or(usize::MAX),
-        );
-        let width = self
-            .config
-            .switcher
-            .width
-            .min(bounds.width.saturating_sub(OUTER_MARGIN).max(1));
-        let content_height = row_height.saturating_mul(u32::try_from(rows).unwrap_or(u32::MAX));
-        let height = content_height
-            .saturating_add(BORDER.saturating_mul(2))
-            .min(available_height)
-            .max(1);
-        let panel = Geometry::new(
-            centered_axis(bounds.x, bounds.width, width),
-            centered_axis(bounds.y, bounds.height, height),
-            width,
-            height,
-        );
         let mut elements = Vec::new();
-        if let Some(element) = solid_geometry_element_with_alpha(
-            panel,
-            color(self.config.theme.active_border),
-            Self::OVERLAY_BACKGROUND_ALPHA,
-            Kind::Unspecified,
-        ) {
-            elements.push(element);
-        }
         if let Some(selected) = cycle.candidates.get(cycle.index).copied()
             && let Some(client) = self.clients.get(selected).copied()
         {
@@ -14099,66 +14113,398 @@ impl Compositor {
                 }
             }
         }
-        let start = focus_cycle_visible_start(cycle.candidates.len(), cycle.index, rows);
-        for (row, candidate) in cycle.candidates.iter().skip(start).take(rows).enumerate() {
-            let row = u32::try_from(row).unwrap_or(u32::MAX);
-            let geometry = Geometry::new(
-                panel
-                    .x
-                    .saturating_add(i32::try_from(BORDER).unwrap_or(i32::MAX)),
-                panel.y.saturating_add(
-                    i32::try_from(BORDER.saturating_add(row.saturating_mul(row_height)))
-                        .unwrap_or(i32::MAX),
-                ),
-                panel.width.saturating_sub(BORDER.saturating_mul(2)),
-                row_height,
+        elements
+    }
+
+    fn with_overlay_font<R>(&self, f: impl FnOnce(&mut Option<OverlayFont>) -> R) -> R {
+        let mut slot = self.overlay_font.borrow_mut();
+        let font = slot.get_or_insert_with(|| OverlayFont::load(&self.config.theme.font));
+        f(font)
+    }
+
+    fn active_overlay_card(&self) -> Option<(OverlayCardKey, Point<i32, Logical>)> {
+        let bounds = self.work_area();
+        if let Some(cycle) = self
+            .focus_cycle
+            .as_ref()
+            .filter(|_| self.config.switcher.enabled)
+            && !cycle.candidates.is_empty()
+            && cycle.index < cycle.candidates.len()
+        {
+            let row_height = self.config.switcher.row_height.max(1);
+            let available_height = bounds.height.saturating_sub(40).max(1);
+            let chrome_height = SWITCHER_CARD_PADDING
+                .saturating_mul(2)
+                .saturating_add(SWITCHER_HEADER_HEIGHT)
+                .saturating_add(SWITCHER_HEADER_GAP);
+            let max_row_budget = available_height
+                .saturating_sub(chrome_height)
+                .max(row_height);
+            let fitting_rows = ((max_row_budget.saturating_add(SWITCHER_ROW_GAP))
+                / row_height.saturating_add(SWITCHER_ROW_GAP).max(1))
+            .max(1);
+            let mut rows = cycle.candidates.len().min(
+                usize::try_from(self.config.switcher.max_rows.min(fitting_rows))
+                    .unwrap_or(usize::MAX),
             );
-            let selected =
-                start.saturating_add(usize::try_from(row).unwrap_or(usize::MAX)) == cycle.index;
-            let background = if selected {
-                self.config.theme.active_titlebar
-            } else {
-                self.config.theme.inactive_titlebar
-            };
-            if let Some(element) = solid_geometry_element_with_alpha(
-                geometry,
-                color(background),
-                Self::OVERLAY_BACKGROUND_ALPHA,
-                Kind::Unspecified,
-            ) {
-                elements.push(element);
+            if cycle.candidates.len() > rows
+                && switcher_card_height(rows, row_height, true) > available_height
+                && rows > 1
+            {
+                rows = rows.saturating_sub(1);
             }
-            let Some(managed) = self.windows.iter().find(|managed| managed.id == *candidate) else {
-                continue;
-            };
-            let padding = self.config.theme.title_padding.min(geometry.width);
-            let (Some(renderer), Some(clip)) = (
-                &self.text_renderer,
-                horizontal_inset(geometry, padding, padding),
-            ) else {
-                continue;
-            };
-            let pixels = u16::try_from(row_height.saturating_mul(3).saturating_div(5).clamp(8, 24))
-                .unwrap_or(12);
-            let origin = text_origin(
-                clip,
-                renderer.measure(&managed.title, pixels),
-                TitleAlignment::Left,
-            );
-            let text_color = color(self.config.theme.title_text);
-            for run in renderer.runs(&managed.title, origin, clip, pixels) {
-                if let Some(element) = solid_geometry_element_with_alpha(
-                    run.geometry,
-                    covered_color(text_color, run.coverage),
-                    Self::OVERLAY_BACKGROUND_ALPHA,
-                    Kind::Unspecified,
-                ) {
-                    elements.push(element);
-                }
+            let width = self
+                .config
+                .switcher
+                .width
+                .min(bounds.width.saturating_sub(40).max(1));
+            let height = switcher_card_height(rows, row_height, cycle.candidates.len() > rows)
+                .min(available_height)
+                .max(1);
+            let loc = Point::from((
+                centered_axis(bounds.x, bounds.width, width),
+                centered_axis(bounds.y, bounds.height, height),
+            ));
+            let start = focus_cycle_visible_start(cycle.candidates.len(), cycle.index, rows);
+            let visible_ids = cycle.candidates[start..start + rows]
+                .iter()
+                .map(|id| id.raw())
+                .collect::<Vec<_>>();
+            return Some((
+                OverlayCardKey::Switcher {
+                    width,
+                    row_height,
+                    selected: cycle.index,
+                    start,
+                    total: cycle.candidates.len(),
+                    visible_ids,
+                },
+                loc,
+            ));
+        }
+
+        if self.config.osd.key_chain
+            && let Some(chain) = self
+                .key_chain
+                .as_ref()
+                .filter(|chain| Instant::now() < chain.deadline)
+        {
+            return Some((
+                OverlayCardKey::KeyChain {
+                    depth: chain.depth,
+                    candidates: chain.candidates.clone(),
+                },
+                Point::from((bounds.x, bounds.y)),
+            ));
+        }
+
+        if self.config.osd.geometry {
+            let resizing_id = self
+                .interactive
+                .and_then(|op| matches!(op.kind, InteractiveKind::Resize(_)).then_some(op.id))
+                .or_else(|| {
+                    self.keyboard_interactive.and_then(|op| {
+                        matches!(op.kind, KeyboardInteractiveKind::Resize { .. }).then_some(op.id)
+                    })
+                });
+            if let Some(id) = resizing_id
+                && let Some(client) = self.clients.get(id).copied()
+            {
+                let outer = self
+                    .client_decoration_extents(client)
+                    .outer_geometry(client.geometry);
+                return Some((
+                    OverlayCardKey::Geometry {
+                        width: client.geometry.width,
+                        height: client.geometry.height,
+                        outer,
+                    },
+                    Point::from((outer.x, outer.y)),
+                ));
             }
         }
-        elements.reverse();
-        elements
+
+        if self.config.osd.workspace
+            && let Some(osd) = self
+                .workspace_osd
+                .as_ref()
+                .filter(|osd| Instant::now() < osd.deadline)
+        {
+            return Some((
+                OverlayCardKey::Workspace {
+                    workspace: osd.workspace.index(),
+                    count: self.clients.workspace_count(),
+                },
+                Point::from((bounds.x, bounds.y)),
+            ));
+        }
+
+        None
+    }
+
+    fn append_overlay_card_elements<R>(
+        &self,
+        renderer: &mut R,
+        output_origin: Point<i32, Logical>,
+        output_scale: f64,
+        elements: &mut Vec<SceneRenderElement<R>>,
+    ) where
+        R: smithay::backend::renderer::Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some((key, default_loc)) = self.active_overlay_card() else {
+            *self.overlay_buffer_cache.borrow_mut() = None;
+            return;
+        };
+        let mut cache_slot = self.overlay_buffer_cache.borrow_mut();
+        let needs_rebuild = cache_slot.as_ref().is_none_or(|cached| {
+            cached.key != key || cached.font_generation != self.font_generation
+        });
+        if needs_rebuild {
+            let bounds = self.work_area();
+            let (canvas, location) = match &key {
+                OverlayCardKey::Switcher {
+                    width,
+                    row_height,
+                    selected,
+                    start,
+                    total,
+                    ..
+                } => {
+                    let Some(cycle) = self.focus_cycle.as_ref() else {
+                        return;
+                    };
+                    let rows =
+                        cycle.candidates.len().saturating_sub(*start).min(
+                            usize::try_from(self.config.switcher.max_rows).unwrap_or(usize::MAX),
+                        );
+                    let active_workspace = self.clients.current_workspace();
+                    let mut badges: Vec<Option<String>> = Vec::with_capacity(rows);
+                    for candidate in &cycle.candidates[*start..*start + rows] {
+                        let badge = self.clients.get(*candidate).and_then(|client| {
+                            if client.iconic {
+                                Some("min".to_owned())
+                            } else {
+                                match client.workspace {
+                                    WorkspaceAssignment::All => Some("all".to_owned()),
+                                    WorkspaceAssignment::Workspace(ws)
+                                        if ws != active_workspace =>
+                                    {
+                                        Some(format!("WS {}", ws.index() + 1))
+                                    }
+                                    WorkspaceAssignment::Workspace(_) => None,
+                                }
+                            }
+                        });
+                        badges.push(badge);
+                    }
+                    let mut items = Vec::with_capacity(rows);
+                    for (row, candidate) in
+                        cycle.candidates[*start..*start + rows].iter().enumerate()
+                    {
+                        let managed = self.windows.iter().find(|w| w.id == *candidate);
+                        let title = managed.map_or("(untitled)", |w| {
+                            if w.title.is_empty() {
+                                "(untitled)"
+                            } else {
+                                w.title.as_str()
+                            }
+                        });
+                        let app_class = managed.map_or("", |w| {
+                            if !w.app_id.is_empty() {
+                                w.app_id.as_str()
+                            } else {
+                                w.app_name.as_str()
+                            }
+                        });
+                        let client = self.clients.get(*candidate);
+                        items.push(SwitcherItem {
+                            title,
+                            app_class,
+                            badge: badges[row].as_deref(),
+                            selected: *start + row == *selected,
+                            iconic: client.is_some_and(|c| c.iconic),
+                            urgent: client.is_some_and(|c| c.presentation.urgent),
+                            icon: None,
+                        });
+                    }
+                    let canvas = self.with_overlay_font(|font| {
+                        render_switcher_card(
+                            &self.config.theme,
+                            font,
+                            *width,
+                            *row_height,
+                            &items,
+                            *selected,
+                            *total,
+                            *start > 0,
+                            *start + rows < *total,
+                            true,
+                        )
+                    });
+                    (canvas, default_loc)
+                }
+                OverlayCardKey::KeyChain { depth, candidates } => {
+                    let bindings = self.config.effective_key_bindings();
+                    let prefix = candidates
+                        .first()
+                        .and_then(|idx| bindings.get(*idx))
+                        .map(|binding| {
+                            binding.key.chords()[..(*depth).min(binding.key.chords().len())]
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_else(|| "Chain".to_owned());
+                    let mut unique = BTreeMap::<String, (Option<String>, usize)>::new();
+                    for index in candidates {
+                        let Some(binding) = bindings.get(*index) else {
+                            continue;
+                        };
+                        let Some(chord) = binding.key.chords().get(*depth) else {
+                            continue;
+                        };
+                        let chord_str = chord.to_string();
+                        if binding.key.chords().len() == depth.saturating_add(1) {
+                            let label = binding.actions.first().map_or_else(
+                                || "Action".to_owned(),
+                                |action| {
+                                    let base = action.short_label();
+                                    if binding.actions.len() > 1 {
+                                        format!("{base} +{}", binding.actions.len() - 1)
+                                    } else {
+                                        base
+                                    }
+                                },
+                            );
+                            unique.insert(chord_str, (Some(label), 0));
+                        } else {
+                            let entry = unique.entry(chord_str).or_insert((None, 0));
+                            entry.1 = entry.1.saturating_add(1);
+                        }
+                    }
+                    let hints = unique
+                        .into_iter()
+                        .map(|(chord, (action, count))| match action {
+                            Some(label) => KeyChainHint {
+                                chord,
+                                label,
+                                is_prefix: false,
+                            },
+                            None => KeyChainHint {
+                                chord,
+                                label: format!("+{count} more…"),
+                                is_prefix: true,
+                            },
+                        })
+                        .collect::<Vec<_>>();
+                    let quit_label = self.config.keyboard.chain_quit_key.to_string();
+                    let max_width = bounds.width.saturating_sub(48).min(480);
+                    let canvas = self.with_overlay_font(|font| {
+                        render_key_chain_hud(
+                            &self.config.theme,
+                            font,
+                            &prefix,
+                            &quit_label,
+                            &hints,
+                            max_width,
+                            true,
+                        )
+                    });
+                    let x = centered_axis(bounds.x, bounds.width, canvas.width);
+                    let bottom = bounds
+                        .y
+                        .saturating_add(i32::try_from(bounds.height).unwrap_or(i32::MAX));
+                    let y = bottom
+                        .saturating_sub(
+                            i32::try_from(canvas.height.saturating_add(36)).unwrap_or(i32::MAX),
+                        )
+                        .max(bounds.y.saturating_add(20));
+                    (canvas, Point::from((x, y)))
+                }
+                OverlayCardKey::Geometry {
+                    width,
+                    height,
+                    outer,
+                } => {
+                    let primary = format!("{width} × {height}");
+                    let canvas = self.with_overlay_font(|font| {
+                        render_osd_pill(&self.config.theme, font, &primary, None, None, true)
+                    });
+                    let x = centered_axis(outer.x, outer.width, canvas.width);
+                    let y = centered_axis(outer.y, outer.height, canvas.height);
+                    (canvas, Point::from((x, y)))
+                }
+                OverlayCardKey::Workspace { workspace, count } => {
+                    let idx = usize::try_from(*workspace).unwrap_or(0);
+                    let total = usize::try_from(*count).unwrap_or(1);
+                    let name = self
+                        .config
+                        .workspaces
+                        .names
+                        .get(idx)
+                        .map_or("Workspace", String::as_str);
+                    let primary = format!("{} · {name}", idx + 1);
+                    let canvas = self.with_overlay_font(|font| {
+                        render_osd_pill(
+                            &self.config.theme,
+                            font,
+                            &primary,
+                            None,
+                            Some((idx, total)),
+                            true,
+                        )
+                    });
+                    let x = centered_axis(bounds.x, bounds.width, canvas.width);
+                    let bottom = bounds
+                        .y
+                        .saturating_add(i32::try_from(bounds.height).unwrap_or(i32::MAX));
+                    let y = bottom
+                        .saturating_sub(
+                            i32::try_from(canvas.height.saturating_add(44)).unwrap_or(i32::MAX),
+                        )
+                        .max(bounds.y.saturating_add(20));
+                    (canvas, Point::from((x, y)))
+                }
+            };
+            let bytes = canvas.to_argb8888_bytes();
+            let buffer = MemoryRenderBuffer::from_slice(
+                &bytes,
+                Fourcc::Argb8888,
+                (
+                    i32::try_from(canvas.width).unwrap_or(1),
+                    i32::try_from(canvas.height).unwrap_or(1),
+                ),
+                1,
+                Transform::Normal,
+                None,
+            );
+            *cache_slot = Some(CachedOverlayCard {
+                key,
+                font_generation: self.font_generation,
+                location,
+                buffer,
+            });
+        }
+
+        if let Some(cached) = cache_slot.as_ref() {
+            let relative = cached.location - output_origin;
+            let physical_loc = relative
+                .to_physical_precise_round::<_, i32>(output_scale)
+                .to_f64();
+            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                physical_loc,
+                &cached.buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                elements.push(SceneRenderElement::from(element));
+            }
+        }
     }
 
     fn apply_state_geometry(
@@ -15179,6 +15525,44 @@ struct WlrForeignToplevelResource {
 #[derive(Clone, Copy)]
 struct WlrForeignToplevelResourceData {
     id: PolicyClientId,
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceOsd {
+    workspace: WorkspaceId,
+    deadline: Instant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OverlayCardKey {
+    Switcher {
+        width: u32,
+        row_height: u32,
+        selected: usize,
+        start: usize,
+        total: usize,
+        visible_ids: Vec<u64>,
+    },
+    KeyChain {
+        depth: usize,
+        candidates: Vec<usize>,
+    },
+    Geometry {
+        width: u32,
+        height: u32,
+        outer: Geometry,
+    },
+    Workspace {
+        workspace: u32,
+        count: u32,
+    },
+}
+
+struct CachedOverlayCard {
+    key: OverlayCardKey,
+    font_generation: u64,
+    location: Point<i32, Logical>,
+    buffer: MemoryRenderBuffer,
 }
 
 #[derive(Clone, Copy)]

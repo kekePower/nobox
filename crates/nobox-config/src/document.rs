@@ -86,6 +86,14 @@ pub enum SettingKey {
     SwitcherRowHeight,
     /// Maximum visible focus-cycle rows.
     SwitcherMaxRows,
+    /// Show the key-chain HUD when a multi-chord prefix is active.
+    OsdKeyChain,
+    /// Show the workspace pill when switching workspaces.
+    OsdWorkspace,
+    /// Show live dimensions while resizing a window.
+    OsdGeometry,
+    /// Auto-hide timeout in milliseconds for transient OSD pills.
+    OsdTimeoutMs,
     /// Menu width.
     MenuWidth,
     /// Menu row height.
@@ -207,6 +215,10 @@ impl SettingKey {
             Self::SwitcherWidth => ("switcher", "width"),
             Self::SwitcherRowHeight => ("switcher", "row_height"),
             Self::SwitcherMaxRows => ("switcher", "max_rows"),
+            Self::OsdKeyChain => ("osd", "key_chain"),
+            Self::OsdWorkspace => ("osd", "workspace"),
+            Self::OsdGeometry => ("osd", "geometry"),
+            Self::OsdTimeoutMs => ("osd", "timeout_ms"),
             Self::MenuWidth => ("menu", "width"),
             Self::MenuRowHeight => ("menu", "row_height"),
             Self::MenuMaxRows => ("menu", "max_rows"),
@@ -711,6 +723,9 @@ fn validate_value_type(key: SettingKey, value: &SettingValue) -> Result<(), Sett
         | SettingKey::CenterFreeSpace
         | SettingKey::WorkspaceWrap
         | SettingKey::SwitcherEnabled
+        | SettingKey::OsdKeyChain
+        | SettingKey::OsdWorkspace
+        | SettingKey::OsdGeometry
         | SettingKey::PanelEnabled
         | SettingKey::PanelShowWorkspaces
         | SettingKey::PanelShowTasks
@@ -764,6 +779,7 @@ fn validate_value_type(key: SettingKey, value: &SettingValue) -> Result<(), Sett
         | SettingKey::SwitcherWidth
         | SettingKey::SwitcherRowHeight
         | SettingKey::SwitcherMaxRows
+        | SettingKey::OsdTimeoutMs
         | SettingKey::MenuWidth
         | SettingKey::MenuRowHeight
         | SettingKey::MenuMaxRows
