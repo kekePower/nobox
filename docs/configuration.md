@@ -118,15 +118,14 @@ settings.
 
 ## `[theme]`
 
-The theme schema includes border width, titlebar height, a server-provided X11
+The theme schema includes border width, titlebar height, a font family or X11
 core `font`, `title_alignment`, `title_padding`, focused/unfocused/urgent
-border and titlebar colors, title text, and button colors. Font names may be
-short aliases such as `fixed` or XLFDs; `xlsfonts` lists what the active X
-server provides. Startup falls back to `fixed` when the configured font is
-unavailable. Titlebars, menus, and the focus switcher share one loaded font
-and use its real ascent, descent, and per-character advances for clipping and
-vertical placement. All typography settings reload in place; an unavailable
-font rejects the reload and preserves the last working theme. Minimize,
+border and titlebar colors, title text, and button colors. On 24/32-bit X11
+displays and Wayland, titlebars, popup menus, the focus switcher, and OSD
+overlays render anti-aliased UTF-8 TrueType text (with automatic core-X11 font
+fallback on X11 when needed). Startup falls back to `fixed` when the configured
+X11 core font is unavailable. All typography settings reload in place; an
+unavailable core font rejects the reload and preserves the last working theme. Minimize,
 maximize/restore, and close controls use bounded vector glyphs in
 `button_glyph`; hover adds a compact outline and an active left-button press
 offsets and thickens the glyph. These states are rendered directly with core
@@ -489,6 +488,12 @@ Details on the less obvious ones:
   end-edge coordinates, positive pixel/fraction sizes, content/outer size
   bases, and typed current/primary/pointer/next/previous/all/numbered output
   selection; `move_to_center` keeps the current size.
+- `send_to_next_output` and `send_to_previous_output` move the target window
+  (including maximized or fullscreen windows, preserving relative placement and
+  clamping to the destination work area) to the adjacent monitor in spatial
+  left-to-right order. `swap_outputs` exchanges all managed windows on the
+  active workspace between the focused window's (or pointer's) monitor and the
+  next monitor.
 - The typed `kill` action is intentionally stronger than close: it
   immediately disconnects the X11 client without sending `WM_DELETE_WINDOW`
   and cleans up any pending ping deadline.

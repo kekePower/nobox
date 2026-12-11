@@ -88,7 +88,8 @@ use nobox_core::{
     directional_grow_geometry, directional_move_geometry, directional_shrink_geometry,
     directional_target, edge_snap_geometry, edge_snap_zone, grow_to_fill_geometry,
     keyboard_move_geometry, move_resize_geometry, pointer_resize_geometry,
-    relative_resize_geometry, scratchpad_axis_placements, smart_placement, tear_off_geometry,
+    relative_resize_geometry, remap_geometry_between_bounds, scratchpad_axis_placements,
+    smart_placement, tear_off_geometry,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication};
 use nobox_runtime::session::{
@@ -6876,6 +6877,7 @@ impl Compositor {
             return;
         }
         if self.menu_session.is_some() {
+            self.cursor_status = CursorImageStatus::default_named();
             self.select_menu_at(location);
             if let Some(pointer) = self.seat.get_pointer() {
                 pointer.motion(
@@ -8763,6 +8765,19 @@ impl Compositor {
                         output,
                     );
                 }
+            }
+            Action::SendToNextOutput => {
+                if let Some(id) = selected {
+                    self.send_client_to_adjacent_output(id, true);
+                }
+            }
+            Action::SendToPreviousOutput => {
+                if let Some(id) = selected {
+                    self.send_client_to_adjacent_output(id, false);
+                }
+            }
+            Action::SwapOutputs => {
+                self.swap_outputs();
             }
             Action::FocusDirection { direction } => {
                 self.focus_direction(selected, direction);
@@ -12397,6 +12412,109 @@ impl Compositor {
         self.configure_client_geometry(id, extents.content_geometry(outer));
     }
 
+    fn move_client_between_outputs(
+        &mut self,
+        id: PolicyClientId,
+        source_output: PolicyOutput,
+        target_output: PolicyOutput,
+    ) {
+        let Some(client) = self.clients.get(id).copied() else {
+            return;
+        };
+        if !client.operations().movable {
+            return;
+        }
+        let source_bounds = self.work_area_for_policy_output(source_output);
+        let target_bounds = self.work_area_for_policy_output(target_output);
+        let extents = self.client_decoration_extents(client);
+        if client.fullscreen.is_some() {
+            self.configure_client_geometry(id, target_output.geometry);
+        } else if let Some(max) = client.maximize {
+            let restore_outer = extents.outer_geometry(max.restore_geometry());
+            let mapped_restore = extents.content_geometry(remap_geometry_between_bounds(
+                restore_outer,
+                source_bounds,
+                target_bounds,
+            ));
+            let available = extents.content_geometry(target_bounds);
+            let _ = self.clients.set_geometry(id, mapped_restore);
+            self.apply_client_maximized_in_area(id, max.horizontal, max.vertical, available);
+        } else {
+            let outer = extents.outer_geometry(client.geometry);
+            let mapped_outer = remap_geometry_between_bounds(outer, source_bounds, target_bounds);
+            let raw_content = extents.content_geometry(mapped_outer);
+            let constrained = client
+                .size_hints
+                .constrain(Size::new(raw_content.width, raw_content.height));
+            let content = Geometry::new(
+                raw_content.x,
+                raw_content.y,
+                constrained.width,
+                constrained.height,
+            );
+            self.clients.set_snap_restore(id, None);
+            self.configure_client_geometry(id, content);
+        }
+        self.sync_focus_and_stacking();
+        self.redraw_needed = true;
+    }
+
+    fn send_client_to_adjacent_output(&mut self, id: PolicyClientId, forward: bool) {
+        let Some(client) = self.clients.get(id).copied() else {
+            return;
+        };
+        let outputs = self.output_set();
+        let extents = self.client_decoration_extents(client);
+        let source_output = outputs.output_for(extents.outer_geometry(client.geometry));
+        let Some(target_output) = outputs.adjacent_output(source_output.id, forward) else {
+            return;
+        };
+        self.move_client_between_outputs(id, source_output, target_output);
+    }
+
+    fn swap_outputs(&mut self) {
+        let outputs = self.output_set();
+        let output_a = self
+            .clients
+            .focused()
+            .and_then(|id| self.clients.get(id).copied())
+            .map_or_else(
+                || outputs.primary(),
+                |client| {
+                    let extents = self.client_decoration_extents(client);
+                    outputs.output_for(extents.outer_geometry(client.geometry))
+                },
+            );
+        let Some(output_b) = outputs.adjacent_output(output_a.id, true) else {
+            return;
+        };
+        let mut to_swap = Vec::new();
+        for id in self.clients.stacking() {
+            if !self.clients.is_visible(id) {
+                continue;
+            }
+            let Some(client) = self.clients.get(id).copied() else {
+                continue;
+            };
+            if client.iconic
+                || !client.operations().movable
+                || matches!(client.policy.role, ClientRole::Dock | ClientRole::Desktop)
+            {
+                continue;
+            }
+            let extents = self.client_decoration_extents(client);
+            let current = outputs.output_for(extents.outer_geometry(client.geometry));
+            if current.id == output_a.id {
+                to_swap.push((id, output_a, output_b));
+            } else if current.id == output_b.id {
+                to_swap.push((id, output_b, output_a));
+            }
+        }
+        for (id, from, to) in to_swap {
+            self.move_client_between_outputs(id, from, to);
+        }
+    }
+
     fn find_scratchpad_client(&mut self, pad: &ScratchpadConfig) -> Option<PolicyClientId> {
         if let Some(&id) = self.scratchpad_clients.get(&pad.name) {
             if self.clients.get(id).is_some() {
@@ -12924,6 +13042,7 @@ impl Compositor {
         self.focus_cycle = None;
         self.mouse_gesture = None;
         self.menu_session = MenuSession::new(menu, target, anchor_x, anchor_y, centered, bounds);
+        self.cursor_status = CursorImageStatus::default_named();
         self.redraw_needed = true;
     }
 

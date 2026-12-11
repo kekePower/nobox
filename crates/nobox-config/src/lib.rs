@@ -909,6 +909,9 @@ impl Config {
             | Action::ShrinkToEdge { .. }
             | Action::MoveResizeTo { .. }
             | Action::MoveToCenter { .. }
+            | Action::SendToNextOutput
+            | Action::SendToPreviousOutput
+            | Action::SwapOutputs
             | Action::FocusDirection { .. }
             | Action::CycleDirection { .. }
             | Action::NextWindow
@@ -3303,6 +3306,12 @@ pub enum Action {
         #[serde(default, alias = "monitor")]
         output: OutputTarget,
     },
+    /// Move the action target to the next output in spatial order.
+    SendToNextOutput,
+    /// Move the action target to the previous output in spatial order.
+    SendToPreviousOutput,
+    /// Swap visible windows between the active output and the next output.
+    SwapOutputs,
     /// Focus, unshade, and raise the nearest client in a spatial direction.
     #[serde(alias = "directional_target_window")]
     FocusDirection {
@@ -3506,6 +3515,9 @@ impl Action {
             Self::ShrinkToEdge { direction } => format!("Shrink {direction:?}"),
             Self::MoveResizeTo { .. } => "Place Window".to_owned(),
             Self::MoveToCenter { .. } => "Center Window".to_owned(),
+            Self::SendToNextOutput => "Next Monitor".to_owned(),
+            Self::SendToPreviousOutput => "Prev Monitor".to_owned(),
+            Self::SwapOutputs => "Swap Monitors".to_owned(),
             Self::FocusDirection { direction } => format!("Focus {direction:?}"),
             Self::CycleDirection { direction } => format!("Cycle {direction:?}"),
             Self::NextWindow => "Next Window".to_owned(),
@@ -6984,5 +6996,25 @@ match = { name = "y" }
             "Scratchpad: term"
         );
         assert_eq!(Action::ToggleFullscreen.short_label(), "Fullscreen");
+
+        let multi = Config::parse(
+            r#"
+[[keyboard.bindings]]
+key = "W-o"
+action = { type = "send_to_next_output" }
+
+[[keyboard.bindings]]
+key = "W-S-o"
+action = { type = "send_to_previous_output" }
+
+[[keyboard.bindings]]
+key = "W-C-o"
+action = { type = "swap_outputs" }
+"#,
+        )
+        .expect("multi-monitor actions parse");
+        assert_eq!(multi.keyboard.bindings.len(), 3);
+        assert_eq!(Action::SendToNextOutput.short_label(), "Next Monitor");
+        assert_eq!(Action::SwapOutputs.short_label(), "Swap Monitors");
     }
 }

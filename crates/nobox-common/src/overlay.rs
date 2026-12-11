@@ -7,7 +7,7 @@
 use std::{collections::HashMap, fs, path::Path};
 
 use fontdue::{Font, FontSettings, Metrics};
-use nobox_config::{RgbColor, ThemeConfig};
+use nobox_config::{RgbColor, ThemeConfig, TitleAlignment};
 
 const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHED_GLYPHS: usize = 1_024;
@@ -1180,6 +1180,163 @@ pub fn render_osd_pill(
     canvas
 }
 
+/// One visible row inside an X11/Wayland popup menu card.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuCardRow<'a> {
+    /// Entry label text (UTF-8); empty for separators.
+    pub label: &'a str,
+    /// Whether this row is a horizontal separator line.
+    pub separator: bool,
+    /// Whether this row opens a submenu (`›` indicator on right).
+    pub submenu: bool,
+    /// Whether this row is currently selected.
+    pub selected: bool,
+    /// Whether this row is disabled/non-selectable.
+    pub disabled: bool,
+}
+
+/// Renders an anti-aliased UTF-8 titlebar text strip with the requested alignment.
+#[allow(clippy::too_many_arguments)]
+pub fn render_titlebar_strip(
+    font: &mut OverlayFont,
+    width: u32,
+    height: u32,
+    background: RgbColor,
+    foreground: RgbColor,
+    title: &str,
+    alignment: TitleAlignment,
+) -> OverlayCanvas {
+    let bg = argb(background, 255);
+    let fg = argb(foreground, 255);
+    let mut canvas = OverlayCanvas::new(width, height, bg);
+    if title.is_empty() || width == 0 || height == 0 {
+        return canvas;
+    }
+    let em =
+        u16::try_from(height.saturating_mul(52).saturating_div(100).clamp(9, 24)).unwrap_or(12);
+    let fitted = font.fit_text(title, width, em);
+    let text_w = font.measure_width(&fitted, em).min(width);
+    let x = match alignment {
+        TitleAlignment::Left => 0,
+        TitleAlignment::Center => i32::try_from(width.saturating_sub(text_w) / 2).unwrap_or(0),
+        TitleAlignment::Right => i32::try_from(width.saturating_sub(text_w)).unwrap_or(0),
+    };
+    font.draw_text(&mut canvas, x, 0, width, height, &fitted, fg, em);
+    canvas
+}
+
+/// Renders a crisp anti-aliased TrueType popup menu preserving exact `row_height * (1 + rows)` geometry.
+pub fn render_menu_card(
+    theme: &ThemeConfig,
+    font: &mut OverlayFont,
+    width: u32,
+    height: u32,
+    row_height: u32,
+    title: &str,
+    rows: &[MenuCardRow<'_>],
+) -> OverlayCanvas {
+    let palette = OverlayPalette::from_theme(theme, 255);
+    let mut canvas = OverlayCanvas::new(width, height, palette.surface);
+    let em = u16::try_from(
+        row_height
+            .saturating_mul(48)
+            .saturating_div(100)
+            .clamp(10, 18),
+    )
+    .unwrap_or(12);
+
+    // Header bar.
+    canvas.fill_rect(0, 0, width, row_height, palette.selected_fill);
+    if row_height > 1 {
+        canvas.fill_rect(
+            0,
+            i32::try_from(row_height.saturating_sub(1)).unwrap_or(0),
+            width,
+            1,
+            palette.hairline,
+        );
+    }
+    let title_budget = width.saturating_sub(24);
+    font.draw_text(
+        &mut canvas,
+        12,
+        0,
+        title_budget,
+        row_height,
+        title,
+        palette.text_primary,
+        em,
+    );
+
+    // Entries (row 1..=rows.len()).
+    for (idx, row) in rows.iter().enumerate() {
+        let y = i32::try_from(
+            row_height.saturating_mul(u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX)),
+        )
+        .unwrap_or(i32::MAX);
+        if row.separator {
+            let line_y = y.saturating_add(i32::try_from(row_height / 2).unwrap_or(0));
+            canvas.fill_rect(10, line_y, width.saturating_sub(20), 1, palette.hairline);
+            continue;
+        }
+        if row.selected {
+            canvas.fill_rounded_rect(
+                4,
+                y.saturating_add(1),
+                width.saturating_sub(8),
+                row_height.saturating_sub(2),
+                4,
+                palette.selected_fill,
+            );
+            let bar_h = row_height.saturating_sub(10).max(6);
+            let bar_y =
+                y.saturating_add(i32::try_from(row_height.saturating_sub(bar_h) / 2).unwrap_or(0));
+            canvas.fill_rounded_rect(6, bar_y, 3, bar_h, 2, palette.accent);
+        }
+        let text_color = if row.disabled {
+            palette.text_muted
+        } else if row.selected {
+            palette.text_primary
+        } else {
+            argb(
+                mix_rgb(theme.inactive_titlebar, theme.title_text, 0.88),
+                255,
+            )
+        };
+        let chevron_space = if row.submenu { 22 } else { 0 };
+        let label_budget = width.saturating_sub(26_u32.saturating_add(chevron_space));
+        font.draw_text(
+            &mut canvas,
+            14,
+            y,
+            label_budget,
+            row_height,
+            row.label,
+            text_color,
+            em,
+        );
+        if row.submenu {
+            let cx = i32::try_from(width.saturating_sub(18)).unwrap_or(0);
+            font.draw_text(
+                &mut canvas,
+                cx,
+                y,
+                14,
+                row_height,
+                "›",
+                if row.selected {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                },
+                em.saturating_add(2),
+            );
+        }
+    }
+
+    canvas
+}
+
 fn monogram_initial(app_class: &str, title: &str) -> char {
     app_class
         .chars()
@@ -1338,5 +1495,51 @@ mod tests {
 
         let geom = render_osd_pill(&theme, &mut font, "800 × 600", Some("80 × 24"), None, false);
         assert!(geom.width >= 120 && geom.height >= 42);
+    }
+
+    #[test]
+    fn titlebar_strip_and_menu_card_render_utf8_text() {
+        let theme = ThemeConfig::default();
+        let Some(mut font) = OverlayFont::load(&theme.font) else {
+            return;
+        };
+        let strip = render_titlebar_strip(
+            &mut font,
+            240,
+            24,
+            theme.active_titlebar,
+            theme.title_text,
+            "Nobox — ÆØÅ",
+            TitleAlignment::Center,
+        );
+        assert_eq!((strip.width, strip.height), (240, 24));
+        let bg = argb(theme.active_titlebar, 255);
+        assert!(strip.pixels.iter().any(|&p| p != bg));
+
+        let rows = [
+            MenuCardRow {
+                label: "Applications",
+                separator: false,
+                submenu: true,
+                selected: true,
+                disabled: false,
+            },
+            MenuCardRow {
+                label: "",
+                separator: true,
+                submenu: false,
+                selected: false,
+                disabled: false,
+            },
+            MenuCardRow {
+                label: "Close Window",
+                separator: false,
+                submenu: false,
+                selected: false,
+                disabled: false,
+            },
+        ];
+        let menu = render_menu_card(&theme, &mut font, 220, 28 * 4, 28, "Window", &rows);
+        assert_eq!((menu.width, menu.height), (220, 112));
     }
 }

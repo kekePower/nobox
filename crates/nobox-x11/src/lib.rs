@@ -36,9 +36,10 @@ use nobox_agent_wire::{
     Step as AgentStep,
 };
 use nobox_common::overlay::{
-    KeyChainHint, OverlayCanvas, OverlayFont, SWITCHER_CARD_PADDING, SWITCHER_HEADER_GAP,
-    SWITCHER_HEADER_HEIGHT, SWITCHER_ROW_GAP, SwitcherIcon, SwitcherItem, render_key_chain_hud,
-    render_osd_pill, render_switcher_card, switcher_card_height,
+    KeyChainHint, MenuCardRow, OverlayCanvas, OverlayFont, SWITCHER_CARD_PADDING,
+    SWITCHER_HEADER_GAP, SWITCHER_HEADER_HEIGHT, SWITCHER_ROW_GAP, SwitcherIcon, SwitcherItem,
+    render_key_chain_hud, render_menu_card, render_osd_pill, render_switcher_card,
+    render_titlebar_strip, switcher_card_height,
 };
 use nobox_config::{
     Action, ActionQuery, ActionQueryContext, ActionQueryTarget, ApplicationIdentity,
@@ -65,7 +66,7 @@ use nobox_core::{
     centered_placement, directional_grow_geometry, directional_move_geometry,
     directional_shrink_geometry, directional_target, edge_snap_geometry, edge_snap_zone,
     grow_to_fill_geometry, move_resize_geometry, pointer_resize_geometry, relative_resize_geometry,
-    scratchpad_axis_placements, smart_placement, tear_off_geometry,
+    remap_geometry_between_bounds, scratchpad_axis_placements, smart_placement, tear_off_geometry,
 };
 use nobox_desktop::{ApplicationCatalog, DesktopApplication, LaunchCommand};
 use nobox_runtime::{
@@ -8725,40 +8726,75 @@ impl WindowManager {
         } else {
             Cow::Borrowed(title)
         };
-        let (text, text_width) = fitted_title_text(
-            &title,
-            text_right.saturating_sub(text_left),
-            255,
-            &self.title_font.metrics,
-        );
-        if !text.is_empty() {
-            let background = if unresponsive {
-                self.decoration_pixels.urgent_titlebar
-            } else if self.clients.focused() == Some(id) {
-                self.decoration_pixels.active_titlebar
-            } else if client.presentation.urgent {
-                self.decoration_pixels.urgent_titlebar
+        let strip_width = text_right.saturating_sub(text_left);
+        let bg_rgb = if unresponsive {
+            self.config.theme.urgent_titlebar
+        } else if self.clients.focused() == Some(id) {
+            self.config.theme.active_titlebar
+        } else if client.presentation.urgent {
+            self.config.theme.urgent_titlebar
+        } else {
+            self.config.theme.inactive_titlebar
+        };
+        let rendered_truetype = if strip_width > 0 && !title.is_empty() {
+            let canvas = self.with_overlay_font(|font| {
+                font.as_mut().map(|f| {
+                    render_titlebar_strip(
+                        f,
+                        strip_width,
+                        titlebar_height,
+                        bg_rgb,
+                        self.config.theme.title_text,
+                        &title,
+                        self.config.theme.title_alignment,
+                    )
+                })
+            });
+            if let Some(canvas) = canvas {
+                self.blit_overlay_canvas_at(
+                    frame.window,
+                    clamp_i16_u32(text_left),
+                    clamp_i16_u32(frame.extents.left),
+                    &canvas,
+                )?
             } else {
-                self.decoration_pixels.inactive_titlebar
-            };
-            self.connection
-                .change_gc(self.title_gc, &ChangeGCAux::new().background(background))?;
-            self.connection.image_text8(
-                frame.window,
-                self.title_gc,
-                aligned_text_x(
-                    self.config.theme.title_alignment,
-                    text_left,
-                    text_right,
-                    text_width,
-                ),
-                text_baseline(
-                    frame.extents.left,
-                    titlebar_height,
-                    &self.title_font.metrics,
-                ),
-                &text,
-            )?;
+                false
+            }
+        } else {
+            false
+        };
+        if !rendered_truetype {
+            let (text, text_width) =
+                fitted_title_text(&title, strip_width, 255, &self.title_font.metrics);
+            if !text.is_empty() {
+                let background = if unresponsive {
+                    self.decoration_pixels.urgent_titlebar
+                } else if self.clients.focused() == Some(id) {
+                    self.decoration_pixels.active_titlebar
+                } else if client.presentation.urgent {
+                    self.decoration_pixels.urgent_titlebar
+                } else {
+                    self.decoration_pixels.inactive_titlebar
+                };
+                self.connection
+                    .change_gc(self.title_gc, &ChangeGCAux::new().background(background))?;
+                self.connection.image_text8(
+                    frame.window,
+                    self.title_gc,
+                    aligned_text_x(
+                        self.config.theme.title_alignment,
+                        text_left,
+                        text_right,
+                        text_width,
+                    ),
+                    text_baseline(
+                        frame.extents.left,
+                        titlebar_height,
+                        &self.title_font.metrics,
+                    ),
+                    &text,
+                )?;
+            }
         }
         for button in [
             frame.minimize_button,
@@ -12239,6 +12275,19 @@ impl WindowManager {
                     )?;
                 }
             }
+            Action::SendToNextOutput => {
+                if let Some(target) = target.or_else(|| self.clients.focused()) {
+                    self.send_client_to_adjacent_output(target, true)?;
+                }
+            }
+            Action::SendToPreviousOutput => {
+                if let Some(target) = target.or_else(|| self.clients.focused()) {
+                    self.send_client_to_adjacent_output(target, false)?;
+                }
+            }
+            Action::SwapOutputs => {
+                self.swap_outputs()?;
+            }
             Action::FocusDirection { direction } => {
                 self.focus_direction(target, direction, timestamp)?;
             }
@@ -13166,6 +13215,152 @@ impl WindowManager {
         Ok(())
     }
 
+    fn move_client_between_outputs(
+        &mut self,
+        id: ClientId,
+        source_output: Output,
+        target_output: Output,
+    ) -> Result<(), X11Error> {
+        let Some(client) = self.clients.get(id).copied() else {
+            return Ok(());
+        };
+        if !client.operations().movable {
+            return Ok(());
+        }
+        let workspace = match client.workspace {
+            WorkspaceAssignment::Workspace(ws) => ws,
+            WorkspaceAssignment::All => self.clients.current_workspace(),
+        };
+        let source_bounds = self
+            .output_work_areas
+            .get(&(source_output.id, workspace))
+            .copied()
+            .unwrap_or(source_output.geometry);
+        let target_bounds = self
+            .output_work_areas
+            .get(&(target_output.id, workspace))
+            .copied()
+            .unwrap_or(target_output.geometry);
+        let extents = self
+            .frames
+            .get(&id)
+            .map_or_else(DecorationExtents::default, |frame| frame.extents);
+
+        if client.fullscreen.is_some() {
+            let geometry = target_output.geometry;
+            self.configure_decorated_client(id, geometry)?;
+            self.clients.set_geometry(id, geometry);
+        } else if let Some(max) = client.maximize {
+            let restore_outer = extents.outer_geometry(max.restore_geometry());
+            let mapped_restore = extents.content_geometry(remap_geometry_between_bounds(
+                restore_outer,
+                source_bounds,
+                target_bounds,
+            ));
+            let available = extents.content_geometry(target_bounds);
+            self.clients.set_geometry(id, mapped_restore);
+            self.set_maximized_in_area(window_id(id), max.horizontal, max.vertical, available)?;
+        } else {
+            let outer = extents.outer_geometry(client.geometry);
+            let mapped_outer = remap_geometry_between_bounds(outer, source_bounds, target_bounds);
+            let raw_content = extents.content_geometry(mapped_outer);
+            let titlebar_height = extents.top.saturating_sub(extents.left);
+            let constrained = x_content_size(
+                client
+                    .size_hints
+                    .constrain(Size::new(raw_content.width, raw_content.height)),
+                titlebar_height,
+            );
+            let content = Geometry::new(
+                raw_content.x,
+                raw_content.y,
+                constrained.width,
+                constrained.height,
+            );
+            self.clients.set_snap_restore(id, None);
+            self.configure_decorated_client(id, content)?;
+            self.clients.set_geometry(id, content);
+            self.draw_title(id)?;
+        }
+        if self.refresh_output_coverage(id) {
+            self.enforce_layers()?;
+        }
+        Ok(())
+    }
+
+    fn send_client_to_adjacent_output(
+        &mut self,
+        id: ClientId,
+        forward: bool,
+    ) -> Result<(), X11Error> {
+        let Some(client) = self.clients.get(id).copied() else {
+            return Ok(());
+        };
+        let extents = self
+            .frames
+            .get(&id)
+            .map_or_else(DecorationExtents::default, |frame| frame.extents);
+        let source_output = self
+            .outputs
+            .output_for(extents.outer_geometry(client.geometry));
+        let Some(target_output) = self.outputs.adjacent_output(source_output.id, forward) else {
+            return Ok(());
+        };
+        self.move_client_between_outputs(id, source_output, target_output)
+    }
+
+    fn swap_outputs(&mut self) -> Result<(), X11Error> {
+        let output_a = self
+            .clients
+            .focused()
+            .and_then(|id| self.clients.get(id).copied())
+            .map_or_else(
+                || self.outputs.primary(),
+                |client| {
+                    let extents = self
+                        .frames
+                        .get(&client.id)
+                        .map_or_else(DecorationExtents::default, |frame| frame.extents);
+                    self.outputs
+                        .output_for(extents.outer_geometry(client.geometry))
+                },
+            );
+        let Some(output_b) = self.outputs.adjacent_output(output_a.id, true) else {
+            return Ok(());
+        };
+        let mut to_swap = Vec::new();
+        for id in self.clients.stacking() {
+            if !self.clients.is_visible(id) {
+                continue;
+            }
+            let Some(client) = self.clients.get(id).copied() else {
+                continue;
+            };
+            if client.iconic
+                || !client.operations().movable
+                || matches!(client.policy.role, ClientRole::Dock | ClientRole::Desktop)
+            {
+                continue;
+            }
+            let extents = self
+                .frames
+                .get(&id)
+                .map_or_else(DecorationExtents::default, |frame| frame.extents);
+            let current = self
+                .outputs
+                .output_for(extents.outer_geometry(client.geometry));
+            if current.id == output_a.id {
+                to_swap.push((id, output_a, output_b));
+            } else if current.id == output_b.id {
+                to_swap.push((id, output_b, output_a));
+            }
+        }
+        for (id, from, to) in to_swap {
+            self.move_client_between_outputs(id, from, to)?;
+        }
+        Ok(())
+    }
+
     fn request_reconfigure(&self) -> Result<(), X11Error> {
         let [cookie_low, cookie_high] = self.runtime_cookie.words();
         let message = ClientMessageEvent::new(
@@ -13396,6 +13591,16 @@ impl WindowManager {
         window: Window,
         canvas: &OverlayCanvas,
     ) -> Result<bool, X11Error> {
+        self.blit_overlay_canvas_at(window, 0, 0, canvas)
+    }
+
+    fn blit_overlay_canvas_at(
+        &self,
+        window: Window,
+        dst_x: i16,
+        dst_y: i16,
+        canvas: &OverlayCanvas,
+    ) -> Result<bool, X11Error> {
         let setup = self.connection.setup();
         let screen = &setup.roots[self.screen_index];
         let depth = screen.root_depth;
@@ -13465,8 +13670,8 @@ impl WindowManager {
                 self.title_gc,
                 x_dimension(canvas.width),
                 u16::try_from(chunk_rows).unwrap_or(1),
-                0,
-                i16::try_from(y).unwrap_or(i16::MAX),
+                dst_x,
+                dst_y.saturating_add(i16::try_from(y).unwrap_or(i16::MAX)),
                 0,
                 depth,
                 &strip[..byte_len],
@@ -13997,7 +14202,7 @@ impl WindowManager {
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
                 NONE,
-                NONE,
+                self.cursors.pointer,
                 timestamp,
             )?
             .reply()?
@@ -14534,6 +14739,60 @@ impl WindowManager {
             .unwrap_or(usize::MAX),
         );
         let start = focus_cycle_visible_start(definition.entries.len(), selected_entry, rows);
+        let menu_rows: Vec<MenuCardRow<'_>> = definition.entries[start..start + rows]
+            .iter()
+            .enumerate()
+            .map(|(row, entry)| {
+                let index = start + row;
+                let selected = index == selected_entry && menu_entry_is_selectable(entry);
+                match entry {
+                    RuntimeMenuEntry::Item { label, .. } => MenuCardRow {
+                        label: label.as_str(),
+                        separator: false,
+                        submenu: false,
+                        selected,
+                        disabled: false,
+                    },
+                    RuntimeMenuEntry::Submenu { label, .. } => MenuCardRow {
+                        label: label.as_str(),
+                        separator: false,
+                        submenu: true,
+                        selected,
+                        disabled: false,
+                    },
+                    RuntimeMenuEntry::Separator { label } => MenuCardRow {
+                        label: label.as_deref().unwrap_or(""),
+                        separator: label.is_none(),
+                        submenu: false,
+                        selected: false,
+                        disabled: label.is_some(),
+                    },
+                }
+            })
+            .collect();
+        let rendered_truetype = {
+            let canvas = self.with_overlay_font(|font| {
+                font.as_mut().map(|f| {
+                    render_menu_card(
+                        &self.config.theme,
+                        f,
+                        overlay.width,
+                        overlay.height,
+                        row_height,
+                        &definition.title,
+                        &menu_rows,
+                    )
+                })
+            });
+            if let Some(canvas) = canvas {
+                self.blit_overlay_canvas(overlay.window, &canvas)?
+            } else {
+                false
+            }
+        };
+        if rendered_truetype {
+            return Ok(());
+        }
         self.connection.change_gc(
             self.title_gc,
             &ChangeGCAux::new().foreground(self.decoration_pixels.inactive_titlebar),

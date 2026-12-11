@@ -167,6 +167,74 @@ impl OutputSet {
         let output = self.output_for(geometry);
         (intersection_area(output.geometry, geometry) > 0).then_some(output)
     }
+
+    /// Returns the next or previous output in deterministic spatial order `(x, y, id)`.
+    ///
+    /// Returns `None` when fewer than two outputs exist.
+    #[must_use]
+    pub fn adjacent_output(&self, current: OutputId, forward: bool) -> Option<Output> {
+        if self.outputs.len() < 2 {
+            return None;
+        }
+        let mut ordered = self.outputs.clone();
+        ordered.sort_by_key(|output| (output.geometry.x, output.geometry.y, output.id.raw()));
+        let position = ordered
+            .iter()
+            .position(|output| output.id == current)
+            .unwrap_or(0);
+        let next_index = if forward {
+            (position + 1) % ordered.len()
+        } else if position == 0 {
+            ordered.len() - 1
+        } else {
+            position - 1
+        };
+        Some(ordered[next_index])
+    }
+}
+
+/// Remaps an outer window geometry from `source_bounds` onto `target_bounds`.
+///
+/// Preserves relative offsets across differently sized monitors and clamps the
+/// window size and position inside `target_bounds` so moved windows remain
+/// immediately reachable.
+#[must_use]
+pub fn remap_geometry_between_bounds(
+    outer: Geometry,
+    source_bounds: Geometry,
+    target_bounds: Geometry,
+) -> Geometry {
+    let width = outer.width.min(target_bounds.width.max(1)).max(1);
+    let height = outer.height.min(target_bounds.height.max(1)).max(1);
+    let src_slack_x = i64::from(source_bounds.width.saturating_sub(outer.width));
+    let dst_slack_x = i64::from(target_bounds.width.saturating_sub(width));
+    let rel_x = i64::from(outer.x)
+        .saturating_sub(i64::from(source_bounds.x))
+        .clamp(0, src_slack_x.max(0));
+    let mapped_x = if src_slack_x > 0 {
+        i64::from(target_bounds.x).saturating_add(rel_x.saturating_mul(dst_slack_x) / src_slack_x)
+    } else {
+        i64::from(target_bounds.x).saturating_add(dst_slack_x / 2)
+    };
+
+    let src_slack_y = i64::from(source_bounds.height.saturating_sub(outer.height));
+    let dst_slack_y = i64::from(target_bounds.height.saturating_sub(height));
+    let rel_y = i64::from(outer.y)
+        .saturating_sub(i64::from(source_bounds.y))
+        .clamp(0, src_slack_y.max(0));
+    let mapped_y = if src_slack_y > 0 {
+        i64::from(target_bounds.y).saturating_add(rel_y.saturating_mul(dst_slack_y) / src_slack_y)
+    } else {
+        i64::from(target_bounds.y).saturating_add(dst_slack_y / 2)
+    };
+
+    Geometry::new(
+        i32::try_from(mapped_x).unwrap_or(target_bounds.x),
+        i32::try_from(mapped_y).unwrap_or(target_bounds.y),
+        width,
+        height,
+    )
+    .clamp_position(target_bounds)
 }
 
 impl Default for OutputSet {
@@ -6539,5 +6607,61 @@ mod tests {
         clients.set_snap_restore(id, Some(original));
         assert!(clients.unmanage(id));
         assert_eq!(clients.snap_restore(id), None);
+    }
+
+    #[test]
+    fn adjacent_output_cycles_spatially_and_remap_clamps_across_sizes() {
+        let single = OutputSet::new([Output {
+            id: OutputId::new(1),
+            geometry: Geometry::new(0, 0, 1920, 1080),
+            primary: true,
+        }]);
+        assert_eq!(single.adjacent_output(OutputId::new(1), true), None);
+
+        let right = Output {
+            id: OutputId::new(1),
+            geometry: Geometry::new(1920, 0, 1280, 720),
+            primary: false,
+        };
+        let left = Output {
+            id: OutputId::new(2),
+            geometry: Geometry::new(0, 0, 1920, 1080),
+            primary: true,
+        };
+        let outputs = OutputSet::new([right, left]);
+        assert_eq!(
+            outputs
+                .adjacent_output(OutputId::new(2), true)
+                .map(|o| o.id),
+            Some(OutputId::new(1))
+        );
+        assert_eq!(
+            outputs
+                .adjacent_output(OutputId::new(1), true)
+                .map(|o| o.id),
+            Some(OutputId::new(2))
+        );
+        assert_eq!(
+            outputs
+                .adjacent_output(OutputId::new(2), false)
+                .map(|o| o.id),
+            Some(OutputId::new(1))
+        );
+
+        // Moving an oversized window from 1920x1080 to 1280x720 clamps cleanly inside target.
+        let remapped = remap_geometry_between_bounds(
+            Geometry::new(100, 100, 1600, 900),
+            left.geometry,
+            right.geometry,
+        );
+        assert_eq!(remapped, Geometry::new(1920, 0, 1280, 720));
+
+        // Moving a centered window preserves centering on the destination output.
+        let centered = remap_geometry_between_bounds(
+            Geometry::new(760, 340, 400, 400),
+            left.geometry,
+            right.geometry,
+        );
+        assert_eq!(centered, Geometry::new(1920 + 440, 160, 400, 400));
     }
 }
